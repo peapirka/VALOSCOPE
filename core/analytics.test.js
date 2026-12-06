@@ -1,0 +1,370 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const A = require('./analytics');
+
+const raw = [
+  { battle_id: '1', game_enum: 'competitive', used_map: { name: '亚海悬城' }, hero_name: '捷风', result_title: '获胜', kda: '20/10/5', score_avg: 250, round_won: 13, round_fail: 8, time: '2026-12-06T10:00:00+08:00' },
+  { battle_id: '2', game_enum: 'competitive', used_map: { name: '亚海悬城' }, hero_name: '捷风', result_title: '失败', kda: '15/15/5', score_avg: 210, round_won: 9, round_fail: 13, time: '2026-12-05T10:00:00+08:00' },
+  { battle_id: '3', game_enum: 'unrated', used_map: { name: '霓虹町' }, hero_name: '猎枭', result_title: '获胜', kda: '10/5/10', score_avg: 180, round_won: 13, round_fail: 6, time: '2026-12-04T10:00:00+08:00' },
+];
+
+test('normalizes raw Mval fields', () => {
+  const matches = A.normalizeMatches(raw);
+  assert.equal(matches.length, 3);
+  assert.equal(matches[0].map, '亚海悬城');
+  assert.equal(matches[0].agent, '捷风');
+  assert.equal(matches[0].kills, 20);
+  assert.equal(matches[0].outcome, 'win');
+});
+
+test('computes weighted KD, KDA and win rate', () => {
+  const s = A.summarize(A.normalizeMatches(raw));
+  assert.equal(s.count, 3);
+  assert.equal(s.wins, 2);
+  assert.equal(s.kd, 45 / 30);
+  assert.ok(Math.abs(s.kda - 65 / 30) < 1e-10);
+  assert.ok(Math.abs(s.winRate - 200 / 3) < 1e-10);
+  assert.ok(Math.abs(s.acs - (250 * 21 + 210 * 22 + 180 * 19) / 62) < 1e-10);
+});
+
+test('map breakdown includes KD and KDA', () => {
+  const rows = A.breakdown(A.normalizeMatches(raw), 'map');
+  assert.equal(rows[0].name, '亚海悬城');
+  assert.equal(rows[0].count, 2);
+  assert.equal(rows[0].winRate, 50);
+  assert.equal(rows[0].kd, 35 / 25);
+  assert.equal(rows[0].kda, 45 / 25);
+});
+
+test('filters by map and mode', () => {
+  const matches = A.normalizeMatches(raw);
+  assert.equal(A.filterMatches(matches, { map: '霓虹町' }).length, 1);
+  assert.equal(A.filterMatches(matches, { mode: 'competitive' }).length, 2);
+  assert.equal(A.filterMatches(matches, { query: '猎枭' }).length, 1);
+});
+
+test('merge deduplicates by match id', () => {
+  const matches = A.normalizeMatches(raw);
+  const merged = A.mergeMatches(matches, [{ ...matches[0], acs: 300 }]);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].acs, 300);
+});
+
+test('parses Mval short dates in the current year', () => {
+  const parsed = A.normalizeMatch({ time: '11-28 21:35:12' }).startedAt;
+  assert.equal(A.formatDate(parsed, false), `${new Date().getFullYear()}-11-28`);
+});
+
+test('maps team deathmatch to its own label', () => {
+  const match = A.normalizeMatch({ game_enum: 'teamdeathmatch', game_mode: '团队乱斗' });
+  assert.equal(match.mode, 'teamdeathmatch');
+  assert.equal(match.modeLabel, '团队乱斗');
+});
+
+test('builds per-agent breakdown inside a map', () => {
+  const rows = A.mapAgentBreakdown(A.normalizeMatches(raw));
+  const ascent = rows.find((row) => row.name === '亚海悬城');
+  assert.equal(ascent.children.length, 1);
+  assert.equal(ascent.children[0].name, '捷风');
+  assert.equal(ascent.children[0].count, 2);
+});
+
+test('never fabricates ADR, KAST, headshot rate or rating from the list', () => {
+  const match = A.normalizeMatch({ kda: '20/10/5', score_avg: 250, round_won: 13, round_fail: 8, result_title: '获胜' });
+  assert.equal(match.adr, null);
+  assert.equal(match.kast, null);
+  assert.equal(match.hs, null);
+  assert.equal(match.rating, null);
+  assert.equal(match.adrEstimated, false);
+  assert.equal(match.kastEstimated, false);
+  assert.equal(match.hsEstimated, false);
+  assert.equal(match.ratingEstimated, false);
+});
+
+test('keeps real values supplied by the scoreboard', () => {
+  const match = A.normalizeMatch({ kda: '20/10/5', score_avg: 250, adr: 160, kast: 78, hs: 26, performance_score: 348 });
+  assert.equal(match.adr, 160);
+  assert.equal(match.kast, 78);
+  assert.equal(match.hs, 26);
+  assert.equal(match.rating, 348);
+});
+
+test('does not treat deathmatch total score as ACS', () => {
+  const match = A.normalizeMatch({ game_enum: 'deathmatch', kda: '20/22/6', score_avg: 6025, round_won: 0, round_fail: 1 });
+  assert.equal(match.acs, null);
+  const s = A.summarize([match]);
+  assert.equal(s.acs, null);
+});
+
+test('assigns season from startedAt using official act anchors', () => {
+  assert.equal(A.normalizeMatch({ time: '2026-12-06T10:00:00+08:00' }).season, '2026-a6');
+  assert.equal(A.normalizeMatch({ time: '2026-05-10T10:00:00+08:00' }).season, '2026-a3');
+  assert.equal(A.normalizeMatch({ time: '2026-01-05T10:00:00+08:00' }).season, '2025-a6');
+  assert.equal(A.seasonLabel('2026-a6'), '2026赛季 · 第六幕');
+});
+
+test('filters matches by season', () => {
+  const matches = A.normalizeMatches(raw);
+  assert.equal(A.filterMatches(matches, { season: '2026-a6' }).length, 3);
+  assert.equal(A.filterMatches(matches, { season: '2025-a6' }).length, 0);
+});
+
+test('timeline follows filtered match sequence instead of calendar days', () => {
+  const rows = A.timeline(A.normalizeMatches(raw), 14);
+  assert.equal(rows.length, 3);
+  assert.ok(rows.every((row) => row.acs !== null));
+  assert.ok(rows.every((row) => row.rating === null));
+});
+
+test('normalizes ten-player scoreboard', () => {
+  const scoreboard = A.normalizeScoreboard({
+    data: {
+      players: [
+        { role_name: '示例玩家', hero_name: '捷风', kda: '21/12/7', score_avg: 268, headshot_rate: 24.5 },
+        { role_name: '对手A', hero_name: '贤者', kda: '14/18/9', score_avg: 198, headshot_rate: 18.2 },
+      ],
+    },
+  }, { selfName: '示例玩家' });
+  assert.equal(scoreboard.length, 2);
+  assert.equal(scoreboard[0].name, '示例玩家');
+  assert.equal(scoreboard[0].isSelf, true);
+  assert.equal(scoreboard[0].kills, 21);
+  assert.equal(scoreboard[1].acs, 198);
+});
+
+test('reads nested hero info and avatar from scoreboard', () => {
+  const scoreboard = A.normalizeScoreboard({
+    data: {
+      list: [
+        { role_name: '示例玩家', hero: { name: '捷风', icon: 'https://example.com/jett.png' }, kda: '21/12/7', score_avg: 268, headshot_rate: 24.5 },
+        { role_name: '对手A', agent_name: '贤者', kda: '14/18/9', score_avg: 198, headshot: 18.2 },
+      ],
+    },
+  }, { selfName: '示例玩家' });
+  assert.equal(scoreboard.length, 2);
+  assert.equal(scoreboard[0].agent, '捷风');
+  assert.equal(scoreboard[0].avatar, 'https://example.com/jett.png');
+  assert.equal(scoreboard[1].agent, '贤者');
+  assert.equal(scoreboard[1].hs, 18.2);
+});
+
+test('drops implausible ACS instead of estimating a replacement', () => {
+  const m = A.normalizeMatch({ battle_id: 'x', kda: '20/10/5', score_avg: 3456, round_won: 13, round_fail: 8 });
+  assert.equal(m.acs, null);
+  const s = A.summarize([m]);
+  assert.equal(s.acs, null);
+});
+
+test('semantic scoreboard parsing finds hero, avatar, hs and rating under unknown keys', () => {
+  const payload = { data: { player_list: [
+    { user_nick: 'Shadow', kills: 21, deaths: 12, assists: 7,
+      roleHeroName: '芮娜', roleHeroIcon: 'https://img.qq.com/agents/rena.png',
+      headShotRate: 31.5, kastValue: 76.2,
+      weapon_stats: [ { weaponName: 'Vandal', kills: 15, headShotRate: 34.1 }, { weaponName: 'Phantom', kills: 4, headShotRate: 22.0 } ] },
+    { user_nick: 'Rival', kills: 9, deaths: 18, assists: 3 },
+  ] } };
+  const players = A.normalizeScoreboard(payload, { selfName: 'Shadow' });
+  assert.equal(players.length, 2);
+  const self = players.find((p) => p.isSelf);
+  assert.equal(self.agent, '芮娜');
+  assert.match(self.avatar, /rena\.png/);
+  assert.equal(self.hs, 31.5);
+  assert.equal(self.kast, 76.2);
+  assert.ok(self.weapons.length >= 1);
+  assert.equal(self.weapons[0].name, 'Vandal');
+  assert.equal(self.weapons[0].hs, 34.1);
+});
+
+test('reads real Mval scoreboard fields: used_agent, head_shots_rate, damage and performance_score', () => {
+  const payload = { data: { detail: { my_team: 'Blue' }, scoreboard: [
+    { user_name: '玩家#123', role_id: 'self', is_me: 1, team: 'Blue', kda: '18/9/7', score_avg: '285',
+      used_agent: { id: 'uuid-15', name: '星礈', icon: 'https://img/15.png', avatar: 'https://img/head15.png' },
+      damage: '178', head_shots_rate: '25.00%', total_head_shots: 13, performance_score: '348', performance_rating: '优秀',
+      first_kill_count: 0, plant_count: 0, defuse_count: 0 },
+    { user_name: '对手#456', role_id: 'rival', team: 'Red', kda: '25/7/8', score_avg: '360',
+      used_agent: { name: '不死鸟', avatar: 'https://img/head06.png' }, damage: '217', head_shots_rate: '12.09%', performance_score: '489' },
+  ] } };
+  const players = A.normalizeScoreboard(payload, { selfId: 'self' });
+  assert.equal(players.length, 2);
+  const self = players.find((p) => p.isSelf);
+  assert.equal(self.name, '玩家#123');
+  assert.equal(self.agent, '星礈');
+  assert.equal(self.agentId, 'uuid-15');
+  assert.match(self.avatar, /head15\.png/);
+  assert.equal(self.team, '我方');
+  assert.equal(self.acs, 285);
+  assert.equal(self.adr, 178);
+  assert.equal(self.hs, 25);
+  assert.equal(self.headshotHits, 13);
+  assert.equal(self.rating, 348);
+  assert.equal(self.grade, '优秀');
+  const rival = players.find((p) => !p.isSelf);
+  assert.equal(rival.agent, '不死鸟');
+  assert.equal(rival.team, '敌方');
+  assert.equal(rival.rating, 489);
+});
+
+test('season table covers years before 2025', () => {
+  const a1 = A.seasonForStartedAt('2023-05-01T10:00:00+08:00');
+  const a2 = A.seasonForStartedAt('2024-09-01T10:00:00+08:00');
+  assert.ok(String(a1).startsWith('2023'));
+  assert.ok(String(a2).startsWith('2024'));
+});
+
+test('career season summary only counts competitive matches and exposes sample counts', () => {
+  const rows = A.normalizeMatches([
+    { battle_id: 'c1', game_enum: 'competitive', time: '2026-11-01 20:00', kda: '20/10/5', score_avg: 300, adr: 180 },
+    { battle_id: 'd1', game_enum: 'deathmatch', time: '2026-11-02 20:00', kda: '30/20/5', score_avg: 6000, adr: 90 },
+    { battle_id: 'h1', game_enum: 'hurm', time: '2026-11-03 20:00', kda: '25/15/5', score_avg: 2500, adr: 80 },
+    { battle_id: 'c2', game_enum: 'competitive', time: '2026-09-01 20:00', kda: '15/15/5', score_avg: 220, adr: 140 },
+  ]);
+  const summary = A.summarize(rows);
+  assert.equal(summary.seasons.length, 2);
+  assert.ok(summary.seasons.every((row) => row.mode === 'competitive'));
+  assert.equal(summary.seasons.reduce((n, row) => n + row.count, 0), 2);
+  assert.equal(summary.seasons.find((row) => row.id === '2026-a6').count, 1);
+  assert.equal(summary.samples.adr, 4);
+  const competitive = A.summarize(A.competitiveOnly(rows));
+  assert.equal(competitive.samples.adr, 2);
+  assert.equal(competitive.samples.acs, 2);
+});
+
+test('ADR and ACS aggregate by rounds, not by simple per-match average', () => {
+  const rows = A.normalizeMatches([
+    { battle_id: 'w1', game_enum: 'competitive', time: '2026-11-01 20:00', kda: '20/10/5', score_avg: 300, adr: 200, round_won: 13, round_fail: 7 },
+    { battle_id: 'w2', game_enum: 'competitive', time: '2026-11-02 20:00', kda: '10/15/5', score_avg: 150, adr: 100, round_won: 4, round_fail: 12 },
+  ]);
+  const s = A.summarize(rows);
+  assert.equal(s.adr, (200 * 20 + 100 * 16) / 36);
+  assert.equal(s.acs, (300 * 20 + 150 * 16) / 36);
+});
+
+test('map breakdown includes first-kill and plant stats without inventing values', () => {
+  const rows = A.normalizeMatches([
+    { battle_id: 'm1', game_enum: 'competitive', time: '2026-11-01 20:00', used_map: 'Ascent', kda: '20/10/5', score_avg: 300, round_won: 13, round_fail: 7, firstKills: 4, result_title: '获胜' },
+    { battle_id: 'm2', game_enum: 'competitive', time: '2026-11-02 20:00', used_map: 'Ascent', kda: '10/15/5', score_avg: 150, round_won: 4, round_fail: 12, firstKills: 0, result_title: '失败' },
+  ]);
+  const [map] = A.breakdown(rows, 'map');
+  assert.equal(map.avgFirstKills, 2);
+  assert.equal(map.firstKillSamples, 2);
+  assert.equal(map.firstKillWinRate, 100);
+  assert.equal(map.avgPlants, null, 'missing plant data must stay null');
+  assert.equal(map.totalRounds, 36);
+});
+
+test('sideWinRates computes attack/defense win rate from real round logs only', () => {
+  // 攻击 4 回合赢 3，防守 4 回合赢 1；round_num=-1 的总览行不算。
+  const match = {
+    mode: 'competitive',
+    roundLog: [
+      { round_num: -1, is_attack: 0, is_win: 0 },
+      { round_num: 0, is_attack: 1, is_win: 1 },
+      { round_num: 1, is_attack: 1, is_win: 1 },
+      { round_num: 2, is_attack: 1, is_win: 1 },
+      { round_num: 3, is_attack: 1, is_win: 0 },
+      { round_num: 4, is_attack: 0, is_win: 1 },
+      { round_num: 5, is_attack: 0, is_win: 0 },
+      { round_num: 6, is_attack: 0, is_win: 0 },
+      { round_num: 7, is_attack: 0, is_win: 0 },
+    ],
+  };
+  const s = A.sideWinRates([match]);
+  assert.equal(s.attackWins, 3);
+  assert.equal(s.attackRounds, 4);
+  assert.equal(s.defenseWins, 1);
+  assert.equal(s.defenseRounds, 4);
+  assert.equal(s.attackWinRate, 75);
+  assert.equal(s.defenseWinRate, 25);
+  assert.equal(s.samples, 1);
+});
+
+test('sideWinRates stays null when no round log exists (no estimation)', () => {
+  const s = A.sideWinRates([{ mode: 'competitive' }, { mode: 'competitive', roundLog: [] }]);
+  assert.equal(s.attackWinRate, null);
+  assert.equal(s.defenseWinRate, null);
+  assert.equal(s.samples, 0);
+});
+
+test('weaponSummary aggregates kills, damage and weighted headshot rate', () => {
+  const matches = [
+    { weapons: [{ name: '幻影', kills: 10, damage: 1600, headshotRate: 20 }, { name: '鬼魅', kills: 2, damage: 120, headshotRate: 50 }] },
+    { weapons: [{ name: '幻影', kills: 10, damage: 1500, headshotRate: 30 }] },
+  ];
+  const list = A.weaponSummary(matches);
+  assert.equal(list[0].name, '幻影');
+  assert.equal(list[0].kills, 20);
+  assert.equal(list[0].damage, 3100);
+  assert.ok(Math.abs(list[0].headshotRate - 25) < 1e-10, 'equal kill counts weight headshot evenly');
+});
+
+test('firstKillSummary derives rate from real first-kill and round counts (no estimation)', () => {
+  const matches = [
+    { firstKills: 3, roundsWon: 13, roundsLost: 5, outcome: 'win' },
+    { firstKills: 1, roundsWon: 8, roundsLost: 13, outcome: 'loss' },
+    { firstKills: 0, roundsWon: 13, roundsLost: 2, outcome: 'win' },
+    { roundsWon: 13, roundsLost: 7, outcome: 'win' }, // 无首杀真值，跳过
+  ];
+  const f = A.firstKillSummary(matches);
+  assert.equal(f.total, 4);
+  assert.equal(f.rounds, 54);
+  assert.equal(f.samples, 3);
+  assert.ok(Math.abs(f.rate - 4 / 54 * 100) < 1e-10);
+  assert.equal(f.withFk, 2);
+  assert.equal(f.withFkWins, 1);
+  assert.equal(f.winRate, 50);
+});
+
+test('firstKillSummary stays null when no real data', () => {
+  const f = A.firstKillSummary([{ roundsWon: 13, roundsLost: 7 }]);
+  assert.equal(f.rate, null);
+  assert.equal(f.samples, 0);
+});
+
+test('rateSummary derives KDR/KPR/DPR from kills, deaths and real rounds', () => {
+  const r = A.rateSummary([
+    { kills: 20, deaths: 10, roundsWon: 13, roundsLost: 7 },
+    { kills: 10, deaths: 10, roundsWon: 10, roundsLost: 10 },
+  ]);
+  assert.equal(r.kills, 30);
+  assert.equal(r.deaths, 20);
+  assert.equal(r.rounds, 40);
+  assert.equal(r.kdr, 1.5);
+  assert.equal(r.kpr, 0.75);
+  assert.equal(r.dpr, 0.5);
+});
+
+test('sideSplit computes attack/defense ADR from round damage, never fabricates side first kills', () => {
+  const s = A.sideSplit([{
+    id: 'm1',
+    roundLog: [
+      { round_num: -1, is_attack: 1, is_win: 1, damage: 999 },
+      { round_num: 0, is_attack: 1, is_win: 1, kills: 2, deaths: 1, damage: 200 },
+      { round_num: 1, is_attack: 0, is_win: 0, kills: 1, deaths: 2, damage: 100 },
+    ],
+  }]);
+  assert.equal(s.attack.adr, 200);
+  assert.equal(s.defense.adr, 100);
+  assert.equal(s.attack.kpr, 2);
+  assert.equal(s.defense.dpr, 2);
+  assert.equal(s.attack.winRate, 100);
+  assert.equal(s.defense.winRate, 0);
+  assert.equal(s.attack.firstKillRate, null);
+});
+
+test('sameTierBaseline only uses real competitive tier samples with at least three matches', () => {
+  const base = (tier) => ({ mode: 'competitive', tier, kills: 20, deaths: 10, assists: 5, roundsWon: 13, roundsLost: 7, acs: 240, adr: 160, kast: 75, hs: 25, outcome: 'win' });
+  const s = A.sameTierBaseline([base(13), base(13), base(13), base(16), base(16)]);
+  assert.equal(s['13'].count, 3);
+  assert.equal(s['13'].kdr, 2);
+  assert.equal(s['13'].kpr, 1);
+  assert.equal(s['16'], undefined);
+});
+
+test('weaponSummary exposes per-weapon ADR without inventing weapon KDR', () => {
+  const list = A.weaponSummary([
+    { id: 'a', roundsWon: 10, roundsLost: 10, weapons: [{ name: '幻影', kills: 10, damage: 1600, headshotRate: 25 }] },
+    { id: 'b', roundsWon: 10, roundsLost: 10, weapons: [{ name: '幻影', kills: 5, damage: 800, headshotRate: 20 }] },
+  ]);
+  assert.equal(list[0].adr, 60);
+  assert.equal(list[0].kdr, null);
+});

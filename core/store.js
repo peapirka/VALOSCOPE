@@ -1,0 +1,209 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(file, value) {
+  ensureDir(path.dirname(file));
+  const temp = `${file}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(value, null, 2), 'utf8');
+  try {
+    fs.renameSync(temp, file);
+  } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EEXIST') {
+      try { fs.unlinkSync(file); } catch { /* 文件本就不存在 */ }
+      fs.renameSync(temp, file);
+    } else {
+      throw error;
+    }
+  }
+}
+
+function copyIfExists(source, target) {
+  try {
+    if (!fs.existsSync(source)) return;
+    ensureDir(path.dirname(target));
+    fs.copyFileSync(source, target);
+  } catch {
+    // 迁移失败不阻塞启动；原文件仍在，不会丢数据。
+  }
+}
+
+const DEFAULT_DATA = {
+  version: 1, profile: null, matches: [], lastSyncedAt: null, source: null, isDemo: false,
+};
+const DEFAULT_SETTINGS = {
+  theme: 'dark', defaultRange: 180, compactRows: false, reduceMotion: false,
+  pageSize: 10, syncDays: 180, syncPages: 12, defaultMode: 'all', fontScale: 'normal',
+};
+
+class AppStore {
+  constructor(userDataPath, safeStorage) {
+    this.rootDir = userDataPath;
+    this.safeStorage = safeStorage;
+    this.accountsDir = path.join(userDataPath, 'accounts');
+    this.metaFile = path.join(userDataPath, 'valoscope-accounts.json');
+    this.legacyDataFile = path.join(userDataPath, 'valoscope-data.json');
+    this.legacySettingsFile = path.join(userDataPath, 'valoscope-settings.json');
+    this.legacyCredentialsFile = path.join(userDataPath, 'valoscope-session.bin');
+    ensureDir(this.accountsDir);
+
+    this.meta = readJson(this.metaFile, null);
+    if (!this.meta || !this.meta.accounts) this.migrateLegacy();
+    if (!this.meta.accounts[this.meta.activeId]) {
+      this.meta.activeId = 'local';
+      this.meta.accounts.local = { id: 'local', label: '本地档案', updatedAt: Date.now() };
+      this.saveMeta();
+    }
+    this.accountId = this.meta.activeId;
+    this.loadAccount(this.accountId);
+  }
+
+  migrateLegacy() {
+    let id = 'local';
+    try {
+      if (fs.existsSync(this.legacyCredentialsFile) && this.safeStorage?.isEncryptionAvailable()) {
+        const credential = JSON.parse(this.safeStorage.decryptString(fs.readFileSync(this.legacyCredentialsFile)).toString('utf8'));
+        const rawId = `${credential.acctype || 'wx'}:${credential.userId || credential.openid || credential.uin || ''}`;
+        id = `legacy-${require('node:crypto').createHash('sha1').update(rawId).digest('hex').slice(0, 12)}`;
+      }
+    } catch { id = 'local'; }
+    const dir = this.accountDir(id);
+    ensureDir(dir);
+    // 复制而不是移动：旧文件留在原处作为备份，升级过程绝不清空用户数据。
+    copyIfExists(this.legacyDataFile, path.join(dir, 'valoscope-data.json'));
+    copyIfExists(this.legacySettingsFile, path.join(dir, 'valoscope-settings.json'));
+    copyIfExists(this.legacyCredentialsFile, path.join(dir, 'valoscope-session.bin'));
+    this.meta = {
+      activeId: id,
+      accounts: { [id]: { id, label: '原账号', updatedAt: Date.now() } },
+    };
+    this.saveMeta();
+  }
+
+  saveMeta() {
+    writeJsonAtomic(this.metaFile, this.meta);
+  }
+
+  accountDir(id = this.accountId) {
+    return path.join(this.accountsDir, String(id || 'local').replace(/[^a-zA-Z0-9_-]/g, '_'));
+  }
+
+  dataFile(id) { return path.join(this.accountDir(id), 'valoscope-data.json'); }
+  settingsFile(id) { return path.join(this.accountDir(id), 'valoscope-settings.json'); }
+  credentialsFile(id) { return path.join(this.accountDir(id), 'valoscope-session.bin'); }
+
+  loadAccount(id) {
+    ensureDir(this.accountDir(id));
+    this.data = { ...DEFAULT_DATA, ...readJson(this.dataFile(id), {}) };
+    this.settings = { ...DEFAULT_SETTINGS, ...readJson(this.settingsFile(id), {}) };
+  }
+
+  getState() {
+    return {
+      ...this.data,
+      settings: this.settings,
+      accountId: this.accountId,
+      credential: this.getCredentialStatus(),
+    };
+  }
+
+  saveState(patch) {
+    this.data = { ...this.data, ...patch, version: 1 };
+    writeJsonAtomic(this.dataFile(), this.data);
+    const meta = this.meta.accounts[this.accountId] || { id: this.accountId };
+    meta.updatedAt = Date.now();
+    meta.records = this.data.matches?.length || 0;
+    if (this.data.profile?.gameName) meta.label = this.data.profile.gameName;
+    if (this.data.profile?.rank) meta.rank = this.data.profile.rank;
+    if (this.data.profile?.avatar) meta.avatar = this.data.profile.avatar;
+    this.meta.accounts[this.accountId] = meta;
+    this.saveMeta();
+    return this.getState();
+  }
+
+  saveSettings(patch) {
+    this.settings = { ...this.settings, ...(patch || {}) };
+    writeJsonAtomic(this.settingsFile(), this.settings);
+    return this.settings;
+  }
+
+  setCredential(credential) {
+    if (!this.safeStorage?.isEncryptionAvailable()) throw new Error('当前系统无法加密保存登录态。');
+    fs.writeFileSync(this.credentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
+    return credential;
+  }
+
+  getCredential() {
+    try {
+      if (!fs.existsSync(this.credentialsFile())) return null;
+      if (!this.safeStorage?.isEncryptionAvailable()) return null;
+      return JSON.parse(this.safeStorage.decryptString(fs.readFileSync(this.credentialsFile())).toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  clearCredential() {
+    try { fs.unlinkSync(this.credentialsFile()); } catch { /* 没有登录态 */ }
+  }
+
+  getCredentialStatus() {
+    const credential = this.getCredential();
+    if (!credential?.savedAt) return { linked: false, expired: false, expiresAt: null };
+    const expiresAt = credential.savedAt + 3 * 86400000;
+    return { linked: true, expired: Date.now() >= expiresAt, expiresAt };
+  }
+
+  // 切换账号只改变当前上下文，不覆盖任何账号的数据或登录态。
+  switchAccount(id, meta = {}) {
+    const key = String(id || 'local').replace(/[^a-zA-Z0-9_-]/g, '_') || 'local';
+    if (key !== this.accountId) {
+      this.accountId = key;
+      this.loadAccount(key);
+    }
+    this.meta.accounts[key] = { ...(this.meta.accounts[key] || { id: key }), ...meta, id: key, updatedAt: Date.now() };
+    this.meta.activeId = key;
+    this.saveMeta();
+    return this.getState();
+  }
+
+  listAccounts() {
+    return Object.values(this.meta.accounts).map((account) => {
+      const id = String(account.id || 'local');
+      const data = { ...DEFAULT_DATA, ...readJson(this.dataFile(id), {}) };
+      let linked = false;
+      try {
+        if (fs.existsSync(this.credentialsFile(id)) && this.safeStorage?.isEncryptionAvailable()) {
+          linked = Boolean(JSON.parse(this.safeStorage.decryptString(fs.readFileSync(this.credentialsFile(id))).toString('utf8'))?.savedAt);
+        }
+      } catch { linked = false; }
+      return {
+        id, label: account.label || data.profile?.gameName || id,
+        rank: account.rank || data.profile?.rank || null,
+        avatar: account.avatar || data.profile?.avatar || null,
+        records: data.matches?.length || 0,
+        linked, active: id === this.accountId,
+      };
+    }).sort((a, b) => Number(b.active) - Number(a.active) || (b.records || 0) - (a.records || 0));
+  }
+
+  resetData() {
+    this.clearCredential();
+    this.data = { ...DEFAULT_DATA };
+    writeJsonAtomic(this.dataFile(), this.data);
+    return this.getState();
+  }
+}
+
+module.exports = { AppStore, readJson, writeJsonAtomic, DEFAULT_DATA, DEFAULT_SETTINGS };

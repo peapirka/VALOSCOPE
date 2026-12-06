@@ -1,0 +1,53 @@
+{
+  "name": "valoscope",
+  "productName": "VALOSCOPE 无畏档案",
+  "version": "1.9.6",
+  "description": "个人无畏契约战绩记录与分析桌面软件",
+  "main": "main.js",
+  "author": "VALOSCOPE",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "test": "node --test core/*.test.js",
+    "smoke": "electron . --smoke",
+    "build": "electron-builder --win portable",
+    "pack": "electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.valoscope.desktop",
+    "productName": "VALOSCOPE 无畏档案",
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "dist/v1.9.6"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "core/**/*",
+      "!core/**/*.test.js",
+      "renderer/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "portable": {
+      "artifactName": "VALOSCOPE-Setup-${version}.exe"
+    }
+  }
+}

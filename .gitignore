@@ -1,0 +1,26 @@
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+*.log
+
+# 本地账号数据 / 登录凭据（严禁提交）
+valoscope-data.json
+valoscope-data.json.*
+valoscope-session.bin
+valoscope-settings.json
+valoscope-accounts.json
+accounts/
+diagnostics/
+*.pdf
+
+# 编辑器与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 环境变量
+.env
+.env.*
