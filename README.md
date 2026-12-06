@@ -6,6 +6,8 @@
 
 > **版本**：v1.9.6 · **平台**：Windows x64 · **技术栈**：Electron 45 + 原生 HTML / CSS / JavaScript
 > **数据存放**：全部在本机，没有任何自建服务器
+>
+> **预编译安装包**：[Releases 页面](https://github.com/peapirka/VALOSCOPE/releases/latest) · **源码**：本仓库
 
 ---
 
@@ -155,7 +157,7 @@
 
 ### 直接运行（推荐）
 
-1. 下载 `VALOSCOPE-Setup-1.9.6.exe`。
+1. 到 [Releases 页面](https://github.com/peapirka/VALOSCOPE/releases/latest) 下载 `VALOSCOPE-Setup-1.9.6.exe`（也可点[此处直接下载](https://github.com/peapirka/VALOSCOPE/releases/download/v1.9.6/VALOSCOPE-Setup-1.9.6.exe)）。
 2. 双击运行（便携版，无需安装）。
 3. 在登录弹窗选择微信或 QQ 扫码。
 4. 登录成功后点「同步战绩」，等待拉取完成。
