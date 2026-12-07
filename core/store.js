@@ -198,6 +198,33 @@ class AppStore {
     }).sort((a, b) => Number(b.active) - Number(a.active) || (b.records || 0) - (a.records || 0));
   }
 
+  // 删除账号。deleteData=false 只从列表移除，磁盘文件保留；true 连目录一起删除。
+  deleteAccount(id, deleteData = false) {
+    const key = String(id || 'local').replace(/[^a-zA-Z0-9_-]/g, '_') || 'local';
+    if (!this.meta.accounts[key]) throw new Error('账号不存在，可能已被移除。');
+    const wasActive = key === this.accountId;
+    delete this.meta.accounts[key];
+
+    if (deleteData) {
+      // accountDir 已对 id 做过白名单过滤，这里不会再拼出用户数据目录之外的路径。
+      try { fs.rmSync(this.accountDir(key), { recursive: true, force: true }); } catch { /* 目录可能已不存在 */ }
+    }
+
+    if (wasActive) {
+      // 删掉当前账号后必须落到仍存在的账号；一个都不剩时补一个空白本地档案。
+      const remaining = Object.keys(this.meta.accounts);
+      const next = remaining[0] || 'local';
+      if (!this.meta.accounts[next]) {
+        this.meta.accounts[next] = { id: next, label: '本地档案', updatedAt: Date.now() };
+      }
+      this.meta.activeId = next;
+      this.accountId = next;
+      this.loadAccount(next);
+    }
+    this.saveMeta();
+    return { state: this.getState(), dataDeleted: Boolean(deleteData) };
+  }
+
   resetData() {
     this.clearCredential();
     this.data = { ...DEFAULT_DATA };

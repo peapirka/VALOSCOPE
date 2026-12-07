@@ -14,6 +14,9 @@ accounts/
 diagnostics/
 *.pdf
 
+# 宣传视频（体积较大，单独分发）
+docs/*.mp4
+
 # 编辑器与系统文件
 .vscode/
 .idea/

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('valoscope', {
   logout: () => ipcRenderer.invoke('auth:logout'),
   listAccounts: () => ipcRenderer.invoke('account:list'),
   switchAccount: (id) => ipcRenderer.invoke('account:switch', id),
+  deleteAccount: (id, deleteData) => ipcRenderer.invoke('account:delete', id, deleteData),
   sync: (options) => ipcRenderer.invoke('auth:sync', options),
   getScoreboard: (matchId) => ipcRenderer.invoke('match:scoreboard', matchId),
   getRounds: (matchId) => ipcRenderer.invoke('match:rounds', matchId),

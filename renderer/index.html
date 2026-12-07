@@ -255,12 +255,23 @@
       <button class="modal-close" data-close="accountModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
       <span class="section-kicker">ACCOUNTS</span>
       <h2 id="accountModalTitle">切换账号</h2>
-      <p class="account-modal-note">每个账号的战绩、段位与偏好分开保存。退出只清除本机登录态，不会删除任何账号的数据。</p>
+      <p class="account-modal-note">每个账号的战绩、段位与偏好分开保存。退出只清除本机登录态；如需彻底移除某个账号，点该行的「删除」并选择是否同时删除数据。</p>
       <div class="account-list" id="accountList"></div>
       <div class="account-modal-actions">
         <button class="button primary" id="accountAddButton">扫码登录另一个账号</button>
         <button class="button ghost" id="accountLogoutButton">退出当前账号（保留数据）</button>
       </div>
+    </div>
+  </div>
+
+  <div class="confirm-backdrop" id="deleteAccountModal" hidden>
+    <div class="modal small-modal" role="alertdialog" aria-modal="true" aria-labelledby="deleteAccountTitle">
+      <button class="modal-close" data-close="deleteAccountModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+      <span class="confirm-icon" data-icon="alert"></span>
+      <h2 id="deleteAccountTitle">删除账号</h2>
+      <p id="deleteAccountText">该账号将从列表中移除。</p>
+      <label class="delete-account-option"><input type="checkbox" id="deleteAccountData" /><span><strong>同时删除本机保存的战绩数据</strong><small>勾选后，该账号的战绩、段位与登录态会从本机永久删除，无法恢复；不勾选则只移除账号记录，数据文件保留。</small></span></label>
+      <div class="confirm-actions"><button class="button ghost" id="deleteAccountCancel">取消</button><button class="button danger" id="deleteAccountOk">删除账号</button></div>
     </div>
   </div>
 

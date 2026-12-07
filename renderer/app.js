@@ -279,7 +279,7 @@ async function renderAccountList() {
   host.innerHTML = accounts.map((account) => `<div class="account-row ${account.active ? 'active' : ''}" data-account="${esc(account.id)}">
     <div class="avatar">${account.avatar ? `<img src="${esc(account.avatar)}" alt=""/>` : esc((account.label || '?').slice(0, 1).toUpperCase())}</div>
     <div class="account-row-copy"><strong>${esc(account.label)}${account.active ? ' · 当前' : ''}</strong><span>${esc(account.rank || '本地档案')} · ${account.records} 场对局 · ${account.linked ? '已保存登录态' : '未登录'}</span></div>
-    ${account.active ? '<span class="pill">使用中</span>' : '<button class="button ghost small" data-switch-account="' + esc(account.id) + '">切换</button>'}
+    <div class="account-row-actions">${account.active ? '<span class="pill">使用中</span>' : `<button class="button ghost small" data-switch-account="${esc(account.id)}">切换</button>`}<button class="button ghost small account-delete" data-delete-account="${esc(account.id)}" data-account-label="${esc(account.label)}" title="删除该账号">删除</button></div>
   </div>`).join('');
   hydrateIcons(host);
 }
@@ -1023,6 +1023,23 @@ function confirmAction({ title, text, okText = '确认', onOk }) {
   openModal('confirmModal');
 }
 
+function confirmDeleteAccount(id, label) {
+  $('#deleteAccountTitle').textContent = '删除账号';
+  $('#deleteAccountText').textContent = `将移除账号「${label}」。删除后会自动切换到其他账号。`;
+  $('#deleteAccountData').checked = false;
+  $('#deleteAccountOk').onclick = async () => {
+    const deleteData = $('#deleteAccountData').checked;
+    closeModal('deleteAccountModal');
+    try {
+      const result = await api.deleteAccount(id, deleteData);
+      setState(result.state);
+      await renderAccountList();
+      toast(deleteData ? '账号及本机数据已删除。' : '账号已移除，数据文件仍保留在本机。');
+    } catch (error) { toast(error.message || '删除失败。', 'error'); }
+  };
+  openModal('deleteAccountModal');
+}
+
 function openMapDetail(name) {
   const rows = A.mapAgentBreakdown(filteredMatches()).filter((row) => row.name === name);
   const detail = rows[0];
@@ -1234,6 +1251,11 @@ function bindEvents() {
   $('#reportImageButton')?.addEventListener('click', () => exportReport('image'));
   $('#accountCard').addEventListener('click', openAccountModal);
   $('#accountList').addEventListener('click', async (event) => {
+    const del = event.target.closest('[data-delete-account]');
+    if (del) {
+      confirmDeleteAccount(del.dataset.deleteAccount, del.dataset.accountLabel || '该账号');
+      return;
+    }
     const button = event.target.closest('[data-switch-account]');
     if (!button) return;
     try {
@@ -1274,6 +1296,7 @@ function bindEvents() {
     onOk: async () => { setState(await api.resetData()); toast('本机数据已清除。'); },
   }));
   $('#confirmCancel').addEventListener('click', () => closeModal('confirmModal'));
+  $('#deleteAccountCancel').addEventListener('click', () => closeModal('deleteAccountModal'));
   $$('.modal-backdrop,.drawer-backdrop,.confirm-backdrop').forEach((backdrop) => backdrop.addEventListener('click', (event) => {
     if (event.target !== backdrop) return;
     if (backdrop.id === 'loginModal') cancelQr();

@@ -64,3 +64,51 @@ test('logout clears only the active credential and keeps match data', () => {
   assert.equal(store.getCredentialStatus().linked, false);
   assert.equal(store.data.matches[0].id, 'keep-me');
 });
+
+test('deleting an account can keep its data files on disk', () => {
+  const dir = tempDir();
+  const store = new AppStore(dir, fakeSafeStorage);
+  store.saveState({ matches: [{ id: 'a1' }] });
+  store.switchAccount('account-b', { label: '账号B' });
+  store.saveState({ matches: [{ id: 'b1' }] });
+  const bDir = store.accountDir('account-b');
+  const result = store.deleteAccount('account-b', false);
+  assert.equal(result.dataDeleted, false);
+  assert.equal(store.listAccounts().some((a) => a.id === 'account-b'), false);
+  assert.ok(fs.existsSync(path.join(bDir, 'valoscope-data.json')), 'data file retained');
+  assert.equal(store.accountId, 'local', 'deleted active account falls back to remaining account');
+  assert.equal(store.data.matches[0].id, 'a1', 'fallback loads the other account');
+});
+
+test('deleting an account with data removes its directory permanently', () => {
+  const dir = tempDir();
+  const store = new AppStore(dir, fakeSafeStorage);
+  store.switchAccount('account-b', { label: '账号B' });
+  store.saveState({ matches: [{ id: 'b1' }] });
+  store.setCredential({ userId: 'B', acctype: 'qc', savedAt: Date.now() });
+  const bDir = store.accountDir('account-b');
+  assert.ok(fs.existsSync(path.join(bDir, 'valoscope-data.json')));
+  const result = store.deleteAccount('account-b', true);
+  assert.equal(result.dataDeleted, true);
+  assert.equal(fs.existsSync(bDir), false, 'account directory removed');
+  assert.equal(store.listAccounts().some((a) => a.id === 'account-b'), false);
+});
+
+test('deleting the last account recreates an empty local profile', () => {
+  const dir = tempDir();
+  const store = new AppStore(dir, fakeSafeStorage);
+  store.saveState({ matches: [{ id: 'only' }] });
+  const result = store.deleteAccount(store.accountId, true);
+  assert.equal(store.accountId, 'local');
+  assert.equal(store.meta.activeId, 'local');
+  assert.equal(store.data.matches.length, 0);
+  assert.equal(store.listAccounts().length, 1);
+  assert.equal(result.state.accountId, 'local');
+});
+
+test('deleting a non-existent account is rejected', () => {
+  const dir = tempDir();
+  const store = new AppStore(dir, fakeSafeStorage);
+  assert.throws(() => store.deleteAccount('missing-id', false), /账号不存在/);
+  assert.equal(store.listAccounts().length, 1);
+});

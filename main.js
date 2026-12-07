@@ -194,13 +194,19 @@ async function runSmokeTest() {
       const toast = document.querySelector('.toast');
       const toastBg = toast ? getComputedStyle(toast).backgroundColor : null;
       const toastColor = toast ? getComputedStyle(toast).color : null;
+      const preview = document.querySelector('.map-preview');
+      const previewAfter = preview ? getComputedStyle(preview, '::after').backgroundImage : '';
+      const previewName = preview?.querySelector('.map-preview-name');
+      const previewNameColor = previewName ? getComputedStyle(previewName).color : null;
       window.__smokePrevTheme = before.settings?.theme || 'dark';
       return {
         rankLight: rankBg.includes('255, 255, 255'),
         donutHole, drawerColor, mapColor, toastBg, toastColor,
+        previewAfter, previewNameColor,
         ok: rankBg.includes('255, 255, 255') && donutHole === 'rgb(255, 255, 255)'
           && drawerColor === 'rgb(255, 255, 255)' && mapColor === 'rgb(255, 255, 255)'
           && (!toast || (toastBg === 'rgb(255, 255, 255)' && toastColor === 'rgb(31, 41, 55)'))
+          && (!preview || (previewAfter.includes('255, 255, 255') && previewNameColor === 'rgb(17, 24, 39)'))
       };
     })()`);
     checks.lightControls = await mainWindow.webContents.executeJavaScript(`(() => {
@@ -218,9 +224,42 @@ async function runSmokeTest() {
       await new Promise(r => setTimeout(r, 180));
       const open = !document.querySelector('#accountModal').hidden;
       const rows = document.querySelectorAll('#accountList .account-row').length;
+      const deleteButtons = document.querySelectorAll('#accountList [data-delete-account]').length;
+      const firstDelete = document.querySelector('#accountList [data-delete-account]');
+      if (firstDelete) firstDelete.click();
+      await new Promise(r => setTimeout(r, 100));
+      const deleteModal = !document.querySelector('#deleteAccountModal').hidden;
+      // 入场动画 .2s，读取时机敏感：轮询等待 animationName，避免偶发 none 抖动。
+      let deleteAnimated = getComputedStyle(document.querySelector('#deleteAccountModal')).animationName;
+      for (let t = 0; t < 12 && deleteAnimated !== 'backdropIn'; t++) {
+        await new Promise(r => setTimeout(r, 60));
+        deleteAnimated = getComputedStyle(document.querySelector('#deleteAccountModal')).animationName;
+      }
+      const hasCheckbox = Boolean(document.querySelector('#deleteAccountData'));
+      document.querySelector('#deleteAccountModal').click();
       document.querySelector('#accountModal').click();
       await new Promise(r => setTimeout(r, 80));
-      return { open, rows, closed: document.querySelector('#accountModal').hidden };
+      return { open, rows, deleteButtons, deleteModal, deleteAnimated, hasCheckbox, closed: document.querySelector('#accountModal').hidden };
+    })()`);
+    // 回归：删除按钮必须带真实账号 id（不是字面量拼接串）；走完整 UI 点击后该账号从列表消失。
+    checks.accountDeleteFlow = await mainWindow.webContents.executeJavaScript(`(async () => {
+      await window.valoscope.switchAccount('diag-ui-other');
+      await window.valoscope.switchAccount('diag-ui-active');
+      document.querySelector('#accountCard').click();
+      await new Promise(r => setTimeout(r, 200));
+      const delBtns = [...document.querySelectorAll('#accountList [data-delete-account]')];
+      // 所有删除按钮的 id 必须是真实账号 id，绝不能是 "' + esc(account.id) + '" 这类字面量。
+      const idLiteralBug = delBtns.some(b => /esc\\(account/.test(b.dataset.deleteAccount || ''));
+      const targetBtn = delBtns.find(b => b.dataset.deleteAccount === 'diag-ui-other');
+      targetBtn?.click();
+      await new Promise(r => setTimeout(r, 200));
+      document.querySelector('#deleteAccountOk')?.click();
+      await new Promise(r => setTimeout(r, 400));
+      const domIds = [...document.querySelectorAll('#accountList .account-row')].map(r => r.dataset.account);
+      const apiIds = (await window.valoscope.listAccounts()).map(a => a.id);
+      const errToast = [...document.querySelectorAll('.toast')].some(t => /账号不存在/.test(t.textContent));
+      await window.valoscope.switchAccount('local');
+      return { found: Boolean(targetBtn), idLiteralBug, goneFromDom: !domIds.includes('diag-ui-other'), goneFromApi: !apiIds.includes('diag-ui-other'), errToast };
     })()`);
     const lightOutputDir = path.join(app.getPath('temp'), 'valoscope-smoke-output');
     fs.mkdirSync(lightOutputDir, { recursive: true });
@@ -375,7 +414,19 @@ async function runSmokeTest() {
     await mainWindow.webContents.executeJavaScript(`(() => { const d = document.querySelector('.match-drawer'); if (d) d.scrollTop = d.scrollHeight; })()`);
     fs.writeFileSync(path.join(lightOutputDir, 'smoke-drawer-wide-bottom.png'), (await mainWindow.webContents.capturePage()).toPNG());
     await mainWindow.webContents.executeJavaScript(`(async () => {
+      await window.valoscope.saveSettings({ theme: 'light' });
       document.querySelector('#matchDrawer')?.click();
+      document.querySelector('[data-page="overview"]')?.click();
+      await new Promise(r => setTimeout(r, 300));
+    })()`);
+    fs.writeFileSync(path.join(lightOutputDir, 'smoke-light-overview.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    // 浅色地图表现卡片：滚动到地图区，直观确认遮罩与名称可读性。
+    await mainWindow.webContents.executeJavaScript(`(async () => {
+      document.querySelector('#mapPreview')?.scrollIntoView({ block: 'center' });
+      await new Promise(r => setTimeout(r, 200));
+    })()`);
+    fs.writeFileSync(path.join(lightOutputDir, 'smoke-light-map-preview.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('[data-page="maps"]').click();
       await new Promise(r => setTimeout(r, 260));
     })()`);
@@ -440,7 +491,8 @@ async function runSmokeTest() {
     fs.writeFileSync(path.join(outputDir, 'smoke-overview.png'), image.toPNG());
       checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
       && checks.seasonOptions >= 2 && checks.trendSwitch === true
-      && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true
+      && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
+      && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
@@ -641,6 +693,17 @@ function registerIpc() {
     send('app:settingsChanged', { ...store.settings, themeDark: nativeTheme.shouldUseDarkColors });
     send('app:themeChanged', { theme: nativeTheme.themeSource, dark: nativeTheme.shouldUseDarkColors });
     return state;
+  });
+  ipcMain.handle('account:delete', (_event, id, deleteData) => {
+    if (activeQr?.controller) activeQr.controller.abort();
+    activeQr = null;
+    memoryCredential = null;
+    const result = store.deleteAccount(id, Boolean(deleteData));
+    applyThemeSource(store.settings?.theme);
+    send('app:dataChanged', result.state);
+    send('app:settingsChanged', { ...store.settings, themeDark: nativeTheme.shouldUseDarkColors });
+    send('app:themeChanged', { theme: nativeTheme.themeSource, dark: nativeTheme.shouldUseDarkColors });
+    return result;
   });
 
   ipcMain.handle('auth:startQr', async (_event, requestedProvider = 'wechat') => {
