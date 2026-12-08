@@ -512,7 +512,7 @@ function renderTrendChart(matches, summary) {
     return `<line x1="${left}" y1="${gy}" x2="${width - right}" y2="${gy}" stroke="rgba(255,255,255,.06)" stroke-dasharray="3 5"/><text x="0" y="${gy + 3}" fill="#5f6d81" font-size="8">${Math.round(value)}</text>`;
   }).join('');
   const labels = data.map((d, i) => i % 3 === 0 || i === data.length - 1 ? `<text x="${x(i)}" y="${height - 5}" text-anchor="middle" fill="#5f6d81" font-size="8">${d.date.slice(5).replace('-', '/')}</text>` : '').join('');
-  const dots = points.map((p) => `<circle cx="${p[0]}" cy="${p[1]}" r="2.3" fill="${color}" stroke="#151d29" stroke-width="1.5"/>`).join('');
+  const dots = points.map((p) => `<circle cx="${p[0]}" cy="${p[1]}" r="2.3" fill="${color}" style="stroke:var(--chart-dot-ring,#151d29)" stroke-width="1.5"/>`).join('');
   const gradientId = isRating ? 'ratingFill' : 'acsFill';
   $('#acsChart').innerHTML = points.length ? `<svg viewBox="0 0 ${width} ${height}" width="100%" height="100%" preserveAspectRatio="none"><defs><linearGradient id="${gradientId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>${grid}<path d="${area}" fill="url(#${gradientId})"/><path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}${labels}</svg>` : `<div style="height:100%;display:grid;place-items:center;color:var(--muted-2);font-size:10px">当前筛选范围没有${isRating ? '表现评分' : ' ACS '}数据</div>`;
   const avg = isRating ? summary.rating : summary.acs;
@@ -846,7 +846,7 @@ function careerTrendSvg(points, metric) {
     return `<line x1="${L}" y1="${gy}" x2="${W - R}" y2="${gy}" stroke="rgba(255,255,255,.06)" stroke-dasharray="3 5"/><text x="4" y="${gy + 3}" fill="#5f6d81" font-size="9">${v.toFixed(conf.digits)}</text>`;
   }).join('');
   const avgLine = `<line x1="${L}" y1="${avgY.toFixed(1)}" x2="${W - R}" y2="${avgY.toFixed(1)}" stroke="${conf.color}" stroke-opacity=".3" stroke-dasharray="4 4"/><text x="${W - R}" y="${(avgY - 4).toFixed(1)}" text-anchor="end" fill="${conf.color}" font-size="9">均值 ${avg.toFixed(conf.digits)}${conf.suffix}</text>`;
-  const dots = coords.map((c, i) => `<circle cx="${c[0].toFixed(1)}" cy="${c[1].toFixed(1)}" r="3.4" fill="${conf.color}" stroke="#151d29" stroke-width="1.6"><title>${esc(valid[i].label)} · ${valid[i].value.toFixed(conf.digits)}${conf.suffix} · ${valid[i].wins}胜${valid[i].losses}负 · ${valid[i].count}场</title></circle>`).join('');
+  const dots = coords.map((c, i) => `<circle cx="${c[0].toFixed(1)}" cy="${c[1].toFixed(1)}" r="3.4" fill="${conf.color}" style="stroke:var(--chart-dot-ring,#151d29)" stroke-width="1.6"><title>${esc(valid[i].label)} · ${valid[i].value.toFixed(conf.digits)}${conf.suffix} · ${valid[i].wins}胜${valid[i].losses}负 · ${valid[i].count}场</title></circle>`).join('');
   const valueLabels = coords.map((c, i) => `<text x="${c[0].toFixed(1)}" y="${(c[1] - 9).toFixed(1)}" text-anchor="middle" fill="#c7d0dc" font-size="9">${valid[i].value.toFixed(conf.digits)}${conf.suffix}</text>`).join('');
   const xLabels = seasonAxisLabels(points, xAt, H - 6);
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${conf.color}" stop-opacity=".22"/><stop offset="1" stop-color="${conf.color}" stop-opacity="0"/></linearGradient></defs>${grid}${area ? `<path d="${area}" fill="url(#${gid})"/>` : ''}${avgLine}<path d="${line}" fill="none" stroke="${conf.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}${valueLabels}${xLabels}</svg>`;
@@ -870,7 +870,7 @@ function careerDualTrendSvg(seriesA, seriesB) {
       const slice = valid.slice(Math.max(0, i - 2), i + 1).map((x) => x.v);
       return { i: p.i, v: slice.reduce((a, b) => a + b, 0) / slice.length };
     });
-    const dots = valid.map((p) => `<circle cx="${xAt(p.i).toFixed(1)}" cy="${yAt(p.v).toFixed(1)}" r="3" fill="${series.conf.color}" stroke="#151d29" stroke-width="1.4"><title>${esc(labels[p.i])} · ${series.conf.label} ${p.v.toFixed(series.conf.digits)}${series.conf.suffix}</title></circle>`).join('');
+    const dots = valid.map((p) => `<circle cx="${xAt(p.i).toFixed(1)}" cy="${yAt(p.v).toFixed(1)}" r="3" fill="${series.conf.color}" style="stroke:var(--chart-dot-ring,#151d29)" stroke-width="1.4"><title>${esc(labels[p.i])} · ${series.conf.label} ${p.v.toFixed(series.conf.digits)}${series.conf.suffix}</title></circle>`).join('');
     return {
       lines: `<path d="${path(valid)}" fill="none" stroke="${series.conf.color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/><path d="${path(rolling)}" fill="none" stroke="${series.conf.color}" stroke-width="1.4" stroke-dasharray="4 4" opacity=".55"/>`,
       dots,
@@ -1585,32 +1585,19 @@ function closeMapDetail() {
   }, 220);
 }
 
-function weaponsHtml(weapons, rounds = 0) {
-  if (!weapons || !weapons.length) return '';
-  const rows = weapons.filter((w) => w.hs !== null || w.kills !== null).sort((a, b) => (b.kills || 0) - (a.kills || 0));
-  if (!rows.length) return '';
-  // 武器 ADR = 该武器本局伤害 ÷ 本局回合数，伤害和回合数都是真值；死亡没有按武器拆分，不显示 KDR。
-  return `<div class="drawer-section-title">WEAPON HEADSHOT · 每种武器爆头率 / ADR</div><div class="table-wrap"><table class="scoreboard-table"><thead><tr><th>武器</th><th>击杀</th><th>ADR</th><th>爆头率</th></tr></thead><tbody>${rows.map((w) => {
-    const adr = Number.isFinite(w.adr) ? w.adr : (rounds > 0 && w.damage ? w.damage / rounds : null);
-    return `<tr><td><strong>${esc(w.name)}</strong></td><td>${w.kills === null ? '—' : w.kills}</td><td>${fmt(adr, 0)}</td><td>${fmt(w.hs ?? w.headshotRate, 1)}${(w.hs ?? w.headshotRate) === null ? '' : '%'}</td></tr>`;
-  }).join('')}</tbody></table></div>`;
-}
-
 function scoreboardHtml(result, match) {
   if (!result?.players?.length) {
     return `<div class="scoreboard-note">${esc(result?.message || '当前记录没有完整记分板。重新同步 WeGame 竞技对局后再试。')}</div>`;
   }
   const players = result.players;
-  const self = players.find((p) => p.isSelf);
-  const weapons = result.weapons || self?.weapons || match?.weapons || [];
   const isWegame = match?.source === 'WeGame' || result?.local === true;
   return `<div class="table-wrap"><table class="scoreboard-table"><thead><tr><th>玩家</th><th>英雄</th><th>队伍</th><th>K / D / A</th><th>KD</th><th>ACS</th><th>ADR</th><th>KAST</th><th>爆头率</th><th>表现评分</th></tr></thead><tbody>${players.map((p) => {
     const agentSrc = agentAsset(p.agent, p.agentId) || p.avatar;
     const agentName = p.agent === '未知英雄' && p.isSelf && match.agent ? match.agent : p.agent;
     const kd = p.deaths > 0 ? (p.kills / p.deaths).toFixed(2) : fmt(p.kills, 2);
     return `<tr class="${p.isSelf ? 'is-self' : ''}"><td><strong>${esc(p.name)}</strong>${p.isSelf ? ' · 你' : ''}</td><td><div class="agent-cell">${agentSrc ? `<img src="${esc(agentSrc)}" alt=""/>` : ''}<span>${esc(agentName)}</span></div></td><td>${esc(p.team || '—')}</td><td>${p.kills} / ${p.deaths} / ${p.assists}</td><td>${kd}</td><td>${fmt(p.acs, 0)}</td><td>${fmt(p.adr, 0)}</td><td>${fmt(p.kast, 1)}${p.kast === null ? '' : '%'}</td><td>${fmt(p.hs, 1)}${p.hs === null ? '' : '%'}</td><td>${fmt(p.rating, 0)}${p.grade ? `<small> ${esc(p.grade)}</small>` : ''}</td></tr>`;
-  }).join('')}</tbody></table></div>${weaponsHtml(weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}<div class="scoreboard-note" style="margin-top:12px">${isWegame
-    ? '记分板来自 WeGame 逐回合数据：击杀 / 死亡 / 助攻 / 队伍 / 英雄为真值；单场 KAST、每武器爆头率与单场 ADR WeGame 不提供，显示「—」不估算。'
+  }).join('')}</tbody></table></div><div class="scoreboard-note" style="margin-top:12px">${isWegame
+    ? '记分板来自 WeGame 逐回合数据：击杀 / 死亡 / 助攻 / 队伍 / 英雄为真值；单场 KAST WeGame 不提供，显示「—」不估算。'
     : `记分板来自 ${esc(match.source || '战绩数据')}。缺失项显示「—」，不估算。`}</div>`;
 }
 
@@ -1649,7 +1636,7 @@ async function openMatch(id) {
     ['表现评分', fmt(match.rating, 0)],
     ['首杀', match.firstKills], ['下包', match.plants], ['拆包', match.defuses], ['回合差', `${match.roundsWon} : ${match.roundsLost}`],
   ];
-  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">COMBAT BREAKDOWN</div><div class="drawer-grid">${stats.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>${roundTimelineHtml(match)}<div id="weaponBody">${weaponsHtml(match.weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}</div><div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${match.source === 'WeGame' ? '正在读取本机保存的十人记分板…' : '同步 WeGame 竞技对局后可读取十人记分板。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
+  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">COMBAT BREAKDOWN</div><div class="drawer-grid">${stats.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>${roundTimelineHtml(match)}<div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${match.source === 'WeGame' ? '正在读取本机保存的十人记分板…' : '同步 WeGame 竞技对局后可读取十人记分板。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
   openModal('matchDrawer');
   hydrateIcons($('#drawerContent'));
   // WeGame 单码的记分板已随同步存到本地，不需要任何第二个登录态。
@@ -1665,10 +1652,6 @@ async function openMatch(id) {
       if (idx >= 0) state.data.matches[idx] = result.match;
     }
     const freshMatch = result?.match || match;
-    if (!$('#matchDrawer').hidden && $('#weaponBody')) {
-      const freshWeapons = result?.weapons || freshMatch?.weapons || match.weapons;
-      $('#weaponBody').innerHTML = weaponsHtml(freshWeapons);
-    }
     if (!$('#matchDrawer').hidden && $('#scoreboardBody')) $('#scoreboardBody').innerHTML = scoreboardHtml(result, freshMatch);
   } catch (error) {
     if ($('#scoreboardBody')) $('#scoreboardBody').innerHTML = `<div class="scoreboard-note">无法读取完整记分板：${esc(error.message || '请稍后重试')}</div>`;

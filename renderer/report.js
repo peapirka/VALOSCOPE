@@ -287,22 +287,22 @@
     const kastNote = kastSeasonOnly
       ? `单场不提供 · 当前赛幕官方 ${pct(kastFallback, 0)}`
       : `${s.samples.kast ? s.samples.kast + ' 场真值' : '暂无真值'}`;
-    // 每项：[标签, 主值, 注释, 副值?, 副值单位?]；副值存在时按总览样式做双值卡。
+    // 每项：[标签, 主值, 注释, 副值?, 副值单位?, 指标含义]；副值存在时按总览样式做双值卡。
     // 第一项表现评分（WeGame 真值）+ ACS（真值派生），第二项 KDA + KD，与总览前两项同构。
     const metrics = [
-      ['表现评分 / ACS', fmt(s.rating, 0), `${s.samples.rating || 0} 场表现评分真值 · ${s.samples.acs || 0} 场 ACS 派生${tierNote('rating', 0)}`, fmt(s.acs, 0), 'ACS'],
-      ['KDA / KD', fmt(s.kda, 2), `${fmt(s.avgKills, 1)} 击杀 / ${fmt(s.avgDeaths, 1)} 死亡 / ${fmt(s.avgAssists, 1)} 助攻${tierNote('kda', 2)}`, fmt(s.kd, 2), 'KD'],
-      ['KPR / DPR', fmt(s.rates?.kpr, 2), `击杀 / 死亡 ÷ 回合${tierNote('kpr', 2)}`, fmt(s.rates?.dpr, 2), 'DPR'],
-      ['首杀率', pct(fkRate, 1), fk.samples ? `${fk.total} 次 / ${fk.rounds} 回合` : '暂无真值'],
-      ['WIN RATE', pct(s.winRate, 0), `${s.count} 场竞技`],
-      ['ADR', fmt(s.adr, 0), `回合加权${tierNote('adr', 0)}`],
-      ['KAST', pct(kastValue, 0), kastNote],
-      ['爆头率', pct(s.hs, 1), `${s.samples.hs || 0} 场真值${tierNote('hs', 1)}`],
+      ['表现评分 / ACS', fmt(s.rating, 0), `${s.samples.rating || 0} 场表现评分真值 · ${s.samples.acs || 0} 场 ACS 派生${tierNote('rating', 0)}`, fmt(s.acs, 0), 'ACS', '表现评分 = WeGame 官方评分（13.06 起取代 ACS）；ACS = 按伤害/击杀/助攻派生的平均战斗分'],
+      ['KDA / KD', fmt(s.kda, 2), `${fmt(s.avgKills, 1)} 击杀 / ${fmt(s.avgDeaths, 1)} 死亡 / ${fmt(s.avgAssists, 1)} 助攻${tierNote('kda', 2)}`, fmt(s.kd, 2), 'KD', 'KDA =（击杀+助攻）÷死亡；KD = 击杀÷死亡'],
+      ['KPR / DPR', fmt(s.rates?.kpr, 2), `击杀 / 死亡 ÷ 回合${tierNote('kpr', 2)}`, fmt(s.rates?.dpr, 2), 'DPR', '每回合击杀数 / 每回合死亡数，衡量输出频率与生存效率'],
+      ['首杀率', pct(fkRate, 1), fk.samples ? `${fk.total} 次 / ${fk.rounds} 回合` : '暂无真值', undefined, undefined, '率先击杀的回合占全部回合的比例'],
+      ['WIN RATE', pct(s.winRate, 0), `${s.count} 场竞技`, undefined, undefined, '获胜场次占总场次的比例'],
+      ['ADR', fmt(s.adr, 0), `回合加权${tierNote('adr', 0)}`, undefined, undefined, 'Average Damage per Round，每回合对敌方造成的平均伤害'],
+      ['KAST', pct(kastValue, 0), kastNote, undefined, undefined, '回合中有击杀、助攻、存活或完成交换的比例'],
+      ['爆头率', pct(s.hs, 1), `${s.samples.hs || 0} 场真值${tierNote('hs', 1)}`, undefined, undefined, '爆头击杀占全部击杀的比例'],
     ];
-    const metricCards = metrics.map(([label, value, note, secondary, unit]) => {
+    const metricCards = metrics.map(([label, value, note, secondary, unit, meaning]) => {
       const dual = secondary !== undefined
         ? `<span class="metric-split"></span><b class="metric-secondary">${esc(secondary)}${unit ? `<small>${esc(unit)}</small>` : ''}</b>` : '';
-      return `<div class="metric"><div class="metric-label">${esc(label)}</div><div class="metric-value${secondary !== undefined ? ' dual' : ''}">${esc(value)}${dual}</div><div class="metric-note">${esc(note)}</div></div>`;
+      return `<div class="metric"><div class="metric-label">${esc(label)}</div><div class="metric-value${secondary !== undefined ? ' dual' : ''}">${esc(value)}${dual}</div><div class="metric-note">${esc(note)}</div><div class="metric-def">${esc(meaning)}</div></div>`;
     }).join('');
 
     // ===== 关键结论：擅长 3 张 + 待提升 3 张，各占一行 =====
@@ -448,6 +448,7 @@
 <style>
   @page { size: A4; margin: 13mm; }
   * { box-sizing: border-box; }
+  html,body{overflow-x:hidden;}
   :root{--font-display:"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;--font-text:"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;}
   body { margin: 0; font-family: var(--font-text); color: #202634; background: #fff; font-size: 12px; line-height: 1.55; }
   h1,h2,.cover h1,.metric-value,.insight-title,.opening-cell strong,.side-ring span,.bar-value,.focus-arrow,.role-badge,.conclusion-title{font-family:var(--font-display);}
@@ -469,16 +470,17 @@
   h2:before{content:"";display:inline-block;width:4px;height:17px;background:#ff4655;border-radius:2px;margin-right:9px;vertical-align:-2px;}
   .section{margin-bottom:30px;page-break-inside:avoid;}
   .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px;}
-  .metric{border:1px solid #e6e9ef;border-radius:10px;padding:13px 14px;background:#fafbfc;}
+  .metric{border:1px solid #e6e9ef;border-radius:10px;padding:13px 14px;background:#fafbfc;min-height:98px;display:flex;flex-direction:column;}
   .metric-label{font-size:10px;color:#7b8494;}
   .metric-value{font-size:26px;font-weight:800;color:#1b2230;letter-spacing:-1px;margin:5px 0 3px;white-space:nowrap;}
   .metric-value small{font-size:11px;font-weight:700;color:#7b8494;margin-left:2px;letter-spacing:0;}
   .metric-value.dual{display:flex;align-items:baseline;gap:8px;}
   .metric-value.dual .metric-split{width:1px;height:20px;background:#dfe3ea;align-self:center;}
   .metric-value.dual .metric-secondary{font-size:17px;color:#5c6675;}
-  .metric-note{font-size:9px;color:#a0a9b8;}
+  .metric-note{font-size:9px;color:#a0a9b8;margin-top:auto;line-height:1.5;}
+  .metric-def{font-size:9px;color:#b2bac8;line-height:1.5;margin-top:3px;}
   .insights{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:10px 0 4px;}
-  .insight-card{border:1px solid #e8ebf0;border-radius:12px;padding:14px 15px;background:linear-gradient(150deg,#fff,#fbfcfe);position:relative;overflow:hidden;}
+  .insight-card{border:1px solid #e8ebf0;border-radius:12px;padding:14px 15px;background:linear-gradient(150deg,#fff,#fbfcfe);position:relative;overflow:hidden;min-height:150px;display:flex;flex-direction:column;}
   .insight-card:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;}
   .accent-red:before{background:#ff4655}.accent-teal:before{background:#1fb89f}.accent-orange:before{background:#ff8a5b}.accent-purple:before{background:#9b7bff}
   .insight-kicker{font-size:9px;letter-spacing:1.2px;font-weight:800;color:#98a1b0;margin-bottom:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
@@ -489,7 +491,7 @@
   .focus-arrow{width:48px;height:48px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#f1ecff;color:#7b5cff;font-weight:800;font-size:24px;flex:0 0 auto;}
   .insight-title{font-size:17px;font-weight:800;color:#1b2230;letter-spacing:-.3px;}
   .insight-stat{font-size:10px;color:#ff4655;font-weight:700;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-  .insight-desc{font-size:10px;color:#7b8494;margin-top:9px;line-height:1.6;}
+  .insight-desc{font-size:10px;color:#7b8494;margin-top:auto;padding-top:9px;line-height:1.6;}
   .chart-legend{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 4px;font-size:11px;color:#5e6878;}
   .chart-legend .lg{display:inline-flex;align-items:center;gap:6px;}
   .chart-legend i{width:10px;height:10px;border-radius:50%;display:inline-block;}
@@ -502,7 +504,7 @@
   .bar-fill{height:100%;border-radius:7px;opacity:.9;}
   .bar-value{width:56px;text-align:right;font-weight:700;color:#1b2230;font-size:11px;}
   .side-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:14px;}
-  .side-cell{text-align:center;border:1px solid #e8ebf0;border-radius:12px;padding:16px;background:#fafbfc;}
+  .side-cell{text-align:center;border:1px solid #e8ebf0;border-radius:12px;padding:16px;background:#fafbfc;min-height:176px;display:flex;flex-direction:column;justify-content:center;}
   .side-label{font-size:12px;color:#5e6878;font-weight:700;}
   .side-ring{width:96px;height:96px;border-radius:50%;margin:12px auto 8px;display:flex;align-items:center;justify-content:center;
     background:conic-gradient(var(--c) calc(var(--pct)*1%),#e9edf3 0);position:relative;}
@@ -534,7 +536,7 @@
   .insight-group-label.bad{color:#ff6b4a;}.insight-group-label.bad:before{background:#ff4655;}
   .insight-card.weak{background:linear-gradient(150deg,#fffafa,#fff);}
   .opening-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px;}
-  .opening-cell{border:1px solid #e8ebf0;border-radius:11px;padding:14px;text-align:center;background:linear-gradient(150deg,#fff,#fafbfc);}
+  .opening-cell{border:1px solid #e8ebf0;border-radius:11px;padding:14px;text-align:center;background:linear-gradient(150deg,#fff,#fafbfc);min-height:104px;display:flex;flex-direction:column;justify-content:center;}
   .opening-cell span{display:block;font-size:10px;color:#7b8494;}
   .opening-cell strong{display:block;font-size:30px;font-weight:800;color:#1b2230;letter-spacing:-1px;margin:4px 0;}
   .opening-cell small{font-size:9px;color:#a0a9b8;}
@@ -546,7 +548,7 @@
   .metric-value{font-size:24px;}
   .insights{gap:10px;}
   .insight-card{padding:12px 13px;}
-  .insight-desc{margin-top:7px;}
+  .insight-desc{padding-top:7px;}
   .side-ring{width:80px;height:80px;}
   .side-cell{padding:12px;}
   .map-cards{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px;}

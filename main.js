@@ -615,6 +615,12 @@ async function runSmokeTest() {
       await new Promise((r) => setTimeout(r, 460));
       return { found: true, full: shown.includes('smoke-long-id') && shown.length > 24, wide, restored: !drawer.classList.contains('wide'), diag: { before, after, wideClass, btn: document.querySelector('#drawerExpandButton')?.textContent } };
     })()`);
+    // 单场详情不再重复显示武器表：WeGame 不提供每武器爆头率真值，两个武器区块已一起移除。
+    checks.drawerNoWeaponTable = await mainWindow.webContents.executeJavaScript(`(() => {
+      const content = document.querySelector('#drawerContent');
+      return !!content && !(content.textContent || '').includes('每种武器爆头率')
+        && !content.querySelector('#weaponBody');
+    })()`);
     // 留一张宽屏长 ID 的实际截图，便于目视确认记分板不再被裁切。
     await mainWindow.webContents.executeJavaScript(`(async () => {
       const row = [...document.querySelectorAll('#recentMatchesTable tbody tr')].find((r) => (r.dataset.match || '').includes('smoke-long-id'));
@@ -634,6 +640,15 @@ async function runSmokeTest() {
       await new Promise(r => setTimeout(r, 300));
     })()`);
     fs.writeFileSync(path.join(lightOutputDir, 'smoke-light-overview.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    // 浅色模式下折线图圆点描边必须随主题变浅：用一个临时圆点读取 CSS 变量解析后的实际颜色。
+    checks.lightDotRing = await mainWindow.webContents.executeJavaScript(`(() => {
+      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('style', 'stroke:var(--chart-dot-ring)');
+      document.body.appendChild(c);
+      const stroke = getComputedStyle(c).stroke;
+      c.remove();
+      return String(stroke).replaceAll(' ', '') === 'rgb(255,255,255)';
+    })()`);
     // 浅色地图表现卡片：滚动到地图区，直观确认遮罩与名称可读性。
     await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('#mapPreview')?.scrollIntoView({ block: 'center' });
@@ -766,6 +781,12 @@ async function runSmokeTest() {
       const weaponKills = weaponDesc && /KPR/.test(weaponSection) && !/[0-9A-F]{8}-[0-9A-F-]{20,}/i.test(weaponSection)
         && weaponSection.includes('筛选时间范围内的竞技');
       const rpiNoWin = !html.includes('胜率 12%') && html.includes('胜率是这些表现的结果');
+      // 视觉回归：八项核心指标都要有含义小字；同级格子（核心/结论/攻守/首杀）用统一最小高度，
+      // 且禁止横向滚动条——图片导出不再叠加 CSS zoom，布局必须与 PDF 一致。
+      const metricDefs = (html.match(/class="metric-def"/g) || []).length;
+      const layoutConsistent = html.includes('html,body{overflow-x:hidden;}')
+        && ['min-height:98px', 'min-height:150px', 'min-height:176px', 'min-height:104px']
+          .every((rule) => html.includes(rule));
       const structure = html.includes('一句话速览') && html.includes('攻守与首杀') && html.includes('跨赛幕成长曲线')
         && html.includes('需提升地图') && html.includes('低效常选') && html.includes('首杀率')
         && html.includes('VALOSCOPE RPI') && html.includes('--font-display') && html.includes('Noto Sans SC')
@@ -775,12 +796,13 @@ async function runSmokeTest() {
         && html.includes('ASSET://brand/avatar.png')
         && html.includes('class="cover-art" src="ASSET://agents/') && !html.includes('class="cover-art" src="ASSET://brand/')
         && (html.match(/[0-9]{1,2} 日/g) || []).length >= 2
-        && insights >= 6 && html.includes('ASSET://') && html.includes('<svg') && !html.includes('最近对局');
+        && insights >= 6 && html.includes('ASSET://') && html.includes('<svg') && !html.includes('最近对局')
+        && metricDefs === 8 && layoutConsistent;
       const pdf = await window.valoscope.exportReport({ html, format: 'pdf', defaultName: 'smoke' });
       const png = await window.valoscope.exportReport({ html, format: 'image', defaultName: 'smoke' });
-      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, core8, frontDual, ratingValue, ratingSane, weaponKills, rpiNoWin, pdfPath: pdf.filePath, pngPath: png.filePath };
+      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, core8, frontDual, ratingValue, ratingSane, weaponKills, rpiNoWin, metricDefs, layoutConsistent, pdfPath: pdf.filePath, pngPath: png.filePath };
     })()`);
-    // 报告 PNG 应是高清长图：zoom=2 让高度翻倍、deviceScaleFactor 让宽度随 DPI 提升（实测 >= 1400）。
+    // 报告 PNG 应是高清长图：deviceScaleFactor=2 让宽度随 DPI 提升（实测 >= 1400），不再叠加 CSS zoom。
     try {
       const pngBuf = fs.readFileSync(checks.reportExport.pngPath);
       checks.reportPngWidth = pngBuf.readUInt32BE(16);
@@ -963,10 +985,11 @@ async function runSmokeTest() {
       && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true
       && checks.reportExport?.structure === true && checks.reportExport?.weaponKills === true && checks.reportExport?.rpiNoWin === true && checks.reportExport?.insights >= 4
-      && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 6000 && checks.careerKast !== null
+      && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 3000 && checks.careerKast !== null
       && checks.rankIcon === true && checks.mapDetail?.opened === true && checks.mapDetail?.rows > 0 && checks.mapDetail?.animated === 'mapPageIn'
       && checks.heatmapOrientation?.orient && checks.mapDetailBack?.hidden === true && checks.mapDetailBack?.gridVisible === true
       && checks.themeQuick === true && checks.sidebarAvatar === true
+      && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true
       && checks.expiredRelogin?.opened === true && checks.expiredRelogin?.title === '重新授权 WeGame'
       && checks.syncExpiredToast?.hasAction === true && checks.syncExpiredToast?.opened === true
@@ -1543,11 +1566,9 @@ function registerIpc() {
     });
     try {
       await reportWindow.loadURL('file:///' + tmpHtml.replace(/\\/g, '/'), { waitUntil: 'load' });
-      if (hiRes) {
-        // CSS zoom=2 让浏览器以 2 倍像素真实重绘（文字锐利，非插值放大）。
-        // 配合 deviceScaleFactor，capturePage 输出 2x 长图；不额外放大窗口高度，避免离屏渲染超大纹理报错。
-        await reportWindow.webContents.executeJavaScript('document.documentElement.style.zoom = 2');
-      }
+      // deviceScaleFactor=2 已让 Chromium 以 2 倍物理像素真实重绘，文字锐利，无需 CSS zoom。
+      // 旧代码额外做 documentElement.style.zoom=2，把布局宽度翻倍，导致长图出现横向滚动条、
+      // 同级格子宽度不一致；PDF 路径没有这一步，所以只有图片格式异常。移除后两条路径布局一致。
       await new Promise((resolve) => setTimeout(resolve, 400));
       if (format === 'pdf') {
         const pdf = await reportWindow.webContents.printToPDF({
