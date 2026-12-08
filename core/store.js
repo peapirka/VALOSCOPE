@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { expiresAtOf } = require('./wegame');
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -102,6 +103,8 @@ class AppStore {
   dataFile(id) { return path.join(this.accountDir(id), 'valoscope-data.json'); }
   settingsFile(id) { return path.join(this.accountDir(id), 'valoscope-settings.json'); }
   credentialsFile(id) { return path.join(this.accountDir(id), 'valoscope-session.bin'); }
+  // WeGame 票据与掌瓦登录态分开存放：二者是独立授权，退出一个不影响另一个。
+  wegameCredentialsFile(id) { return path.join(this.accountDir(id), 'valoscope-wegame-session.bin'); }
 
   loadAccount(id) {
     ensureDir(this.accountDir(id));
@@ -115,6 +118,21 @@ class AppStore {
       settings: this.settings,
       accountId: this.accountId,
       credential: this.getCredentialStatus(),
+      wegameCredential: this.getWegameCredentialStatus(),
+    };
+  }
+
+  getWegameCredentialStatus() {
+    const credential = this.getWegameCredential();
+    if (!credential?.tgp_ticket) return { linked: false, expired: false, expiresAt: null };
+    // expires 是相对秒数（如 604800=7天），交给 wegame.expiresAtOf 统一换算，
+    // 避免把有效期长度误当绝对时间戳而永远判定过期。
+    const expiresAt = expiresAtOf(credential)
+      ?? (Number(credential.savedAt) || 0) + (Number(credential.refresh_wt_span) || 1800) * 1000;
+    return {
+      linked: true,
+      expired: Boolean(credential.needsRelogin) || (expiresAt > 0 && Date.now() >= expiresAt),
+      expiresAt: expiresAt > 0 ? expiresAt : null,
     };
   }
 
@@ -158,6 +176,27 @@ class AppStore {
     try { fs.unlinkSync(this.credentialsFile()); } catch { /* 没有登录态 */ }
   }
 
+  setWegameCredential(credential) {
+    if (!this.safeStorage?.isEncryptionAvailable()) throw new Error('当前系统无法加密保存登录态。');
+    fs.writeFileSync(this.wegameCredentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
+    return credential;
+  }
+
+  getWegameCredential() {
+    try {
+      const file = this.wegameCredentialsFile();
+      if (!fs.existsSync(file)) return null;
+      if (!this.safeStorage?.isEncryptionAvailable()) return null;
+      return JSON.parse(this.safeStorage.decryptString(fs.readFileSync(file)).toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  clearWegameCredential() {
+    try { fs.unlinkSync(this.wegameCredentialsFile()); } catch { /* 没有 WeGame 登录态 */ }
+  }
+
   getCredentialStatus() {
     const credential = this.getCredential();
     if (!credential?.savedAt) return { linked: false, expired: false, expiresAt: null };
@@ -188,12 +227,19 @@ class AppStore {
           linked = Boolean(JSON.parse(this.safeStorage.decryptString(fs.readFileSync(this.credentialsFile(id))).toString('utf8'))?.savedAt);
         }
       } catch { linked = false; }
+      let wegameLinked = false;
+      try {
+        const file = this.wegameCredentialsFile(id);
+        if (fs.existsSync(file) && this.safeStorage?.isEncryptionAvailable()) {
+          wegameLinked = Boolean(JSON.parse(this.safeStorage.decryptString(fs.readFileSync(file)).toString('utf8'))?.tgp_ticket);
+        }
+      } catch { wegameLinked = false; }
       return {
         id, label: account.label || data.profile?.gameName || id,
         rank: account.rank || data.profile?.rank || null,
         avatar: account.avatar || data.profile?.avatar || null,
         records: data.matches?.length || 0,
-        linked, active: id === this.accountId,
+        linked, wegameLinked, active: id === this.accountId,
       };
     }).sort((a, b) => Number(b.active) - Number(a.active) || (b.records || 0) - (a.records || 0));
   }
@@ -227,6 +273,7 @@ class AppStore {
 
   resetData() {
     this.clearCredential();
+    this.clearWegameCredential();
     this.data = { ...DEFAULT_DATA };
     writeJsonAtomic(this.dataFile(), this.data);
     return this.getState();

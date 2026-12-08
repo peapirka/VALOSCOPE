@@ -74,6 +74,11 @@ function validAcs(value) {
   const n = num(value, NaN);
   return Number.isFinite(n) && n >= ACS_MIN && n <= ACS_MAX ? Math.round(n) : null;
 }
+// WeGame 单场 kast 字段实测恒为 0（占位），0 不能当真值；只接受 0<v<=100。
+function validKast(value) {
+  const n = num(value, NaN);
+  return Number.isFinite(n) && n > 0 && n <= 100 ? n : null;
+}
 
 // 旧版本留下的估算函数：保留导出兼容历史数据，但统计口径不再调用它们。
 // ADR 来自记分板 damage（回合伤害），KAST 掌瓦当前接口没有提供，不能凭 KDA 推。
@@ -187,9 +192,25 @@ function seasonForStartedAt(startedAt, raw = {}) {
   return current;
 }
 
+// WeGame 赛幕 id 是 UUID，界面不能用它当用户可见文案。同步后把 sid -> 官方名称注册进来。
+const seasonNameOverrides = new Map();
+function registerSeasonLabels(rows) {
+  seasonNameOverrides.clear();
+  for (const row of rows || []) {
+    if (row?.sid && row?.name) seasonNameOverrides.set(String(row.sid), String(row.name));
+  }
+}
+// 把「2026赛季 第六幕」压成「V26第六幕」，走势图横轴不会挤成一团。
+function shortSeasonName(name) {
+  const text = String(name || '').trim();
+  const match = text.match(/(20\d{2})\s*赛季\s*[·・\-]*\s*(第?[一二三四五六七八九十\d]+幕)/);
+  return match ? `V${match[1].slice(2)}${match[2]}` : text;
+}
 function seasonLabel(id) {
   if (!id) return '未知赛幕';
-  return SEASONS.find((season) => season.id === id)?.label || String(id);
+  const registered = seasonNameOverrides.get(String(id));
+  if (registered) return shortSeasonName(registered);
+  return shortSeasonName(SEASONS.find((season) => season.id === id)?.label || String(id));
 }
 
 function normalizeMode(raw) {
@@ -225,13 +246,14 @@ function normalizeMatch(raw, index = 0) {
     : null;
   const directAcs = validAcs(reportedAcs);
   const directAdr = firstNumber(raw, ['adr', 'damagePerRound', 'averageDamagePerRound'], null);
-  const directKast = firstNumber(raw, ['kast', 'kastPct', 'killAssistTradeDamagePct'], null)
-    ?? pctOf(semanticFind(listedFields, KEY_KAST, (v) => pctOf(v) !== null));
+  const directKast = validKast(firstNumber(raw, ['kast', 'kastPct', 'killAssistTradeDamagePct'], null))
+    ?? validKast(semanticFind(listedFields, KEY_KAST, (v) => validKast(v) !== null));
   const directHs = firstNumber(raw, ['hs', 'headshotRate', 'headshotPct', 'headshot_percent', 'headshot_rate'], null)
     ?? pctOf(semanticFind(listedFields, KEY_HS, (v) => pctOf(v) !== null));
-  // 掌瓦表现评分是 0-500 的档位分（如 348/489），不是 0-100；kda_score 是 KD，不是评分。
-  const reportedRating = firstNumber(raw, ['performance_score', 'rating', 'score_rating'], null)
-    ?? semanticFind(listedFields, /(performance.?score|表现评分)/i, (v) => num(v, NaN) >= 0 && num(v, NaN) <= 600);
+  // 表现评分（Performance Score，13.06 起取代 ACS）：WeGame 的 performanceScore
+  // = statsScore÷回合，是界面上的几百量级真值，battleToRawMatch 以 rating 字段传入。
+  // 只认显式字段，绝不与派生的 ACS 混用；掌瓦表现评分是 0-500 档位分，kda_score 是 KD 不是评分。
+  const reportedRating = firstNumber(raw, ['rating', 'performance_score', 'score_rating'], null);
   const rating = reportedRating === null ? null : Math.round(num(reportedRating, NaN) * 10) / 10;
   const grade = raw.score_level || raw.scoreLevel || {};
   return {
@@ -241,7 +263,7 @@ function normalizeMatch(raw, index = 0) {
     map, mapId, agent, agentId, outcome,
     kills, deaths, assists,
     acs: directAcs,
-    acsEstimated: false,
+    acsEstimated: Boolean(raw.acsEstimated),
     adr: directAdr,
     adrEstimated: false,
     kast: directKast,
@@ -268,6 +290,11 @@ function normalizeMatch(raw, index = 0) {
     sideStats: raw.sideStats || null,
     roundLog: raw.roundLog || null,
     weapons: raw.weapons || null,
+    // WeGame 单码同步留下的本地真值：十人记分板、逐回合击杀事件、当前账号 subject。
+    // 这些数据不涉及新的统计推断，归一化时必须原样保留，否则地图热力图会在升级后消失。
+    scoreboard: Array.isArray(raw.scoreboard) ? raw.scoreboard : null,
+    killEvents: Array.isArray(raw.killEvents) ? raw.killEvents : null,
+    subject: raw.subject ? String(raw.subject) : null,
     raw,
   };
 }
@@ -294,6 +321,21 @@ function mergeMatches(existing = [], incoming = []) {
     const tb = Date.parse(b.startedAt) || 0;
     return tb - ta;
   });
+}
+
+// WeGame 重复同步：同一个 subject（游戏角色唯一标识）的历史对局按 id 合并，
+// 新拉取的结果覆盖同 id 的旧字段，窗口外的老对局继续保留。
+// 换号时旧 subject 的对局不能混进新账号，否则两份数据会互相污染。
+function mergeSyncedMatches(existing = [], incoming = [], subject = '', previousSubject = '') {
+  const current = String(subject || '');
+  const previous = String(previousSubject || '');
+  const kept = (Array.isArray(existing) ? existing : []).filter((match) => {
+    const own = match && match.subject ? String(match.subject) : '';
+    if (current && own && own !== current) return false;
+    if (current && previous && previous !== current && (!own || own === previous)) return false;
+    return true;
+  });
+  return mergeMatches(kept, Array.isArray(incoming) ? incoming : []);
 }
 
 function kd(matches) {
@@ -349,6 +391,8 @@ function winRate(matches) {
 function firstKillSummary(matches) {
   let firstKills = 0, rounds = 0, samples = 0;
   let withFk = 0, withFkWins = 0;
+  // 逐回合首杀：WeGame 的事件顺序给出每回合第一个击杀，按「有首杀的回合」算回合胜率。
+  let fkRounds = 0, fkRoundWins = 0, roundSamples = 0;
   for (const match of matches || []) {
     const fk = num(match?.firstKills, NaN);
     const won = num(match?.roundsWon, 0) + num(match?.roundsLost, 0);
@@ -358,12 +402,27 @@ function firstKillSummary(matches) {
       samples += 1;
       if (fk > 0) { withFk += 1; if (match?.outcome === 'win') withFkWins += 1; }
     }
+    for (const round of match?.roundLog || []) {
+      const personal = num(round?.firstKill, NaN);
+      if (!Number.isFinite(personal)) continue;
+      roundSamples += 1;
+      if (personal === 1) {
+        fkRounds += 1;
+        if (num(round.is_win, 0) === 1) fkRoundWins += 1;
+      }
+    }
   }
+  const matchWinRate = withFk ? withFkWins / withFk * 100 : null;
+  const roundWinRate = fkRounds ? fkRoundWins / fkRounds * 100 : null;
   return {
     total: firstKills, rounds, samples,
     perMatch: samples ? firstKills / samples : null,
     rate: rounds ? firstKills / rounds * 100 : null,
-    winRate: withFk ? withFkWins / withFk * 100 : null,
+    // 首杀后胜率优先用回合口径；没有逐回合首杀时才回退到「有首杀的场次胜率」。
+    winRate: roundWinRate ?? matchWinRate,
+    basis: roundWinRate !== null ? 'round' : matchWinRate !== null ? 'match' : null,
+    matchWinRate, roundWinRate,
+    fkRounds, fkRoundWins, roundSamples,
     withFk, withFkWins,
   };
 }
@@ -390,8 +449,8 @@ function rateSummary(matches) {
 // 因此可以严谨算出攻守各自的 ADR、KPR、DPR；首杀只有全场总数，不能拆边，保持 null。
 function sideSplit(matches) {
   const sides = {
-    attack: { rounds: 0, wins: 0, kills: 0, deaths: 0, damage: 0, samples: 0 },
-    defense: { rounds: 0, wins: 0, kills: 0, deaths: 0, damage: 0, samples: 0 },
+    attack: { rounds: 0, wins: 0, kills: 0, deaths: 0, damage: 0, samples: 0, fkRounds: 0, fkRoundWins: 0, fkRoundSamples: 0 },
+    defense: { rounds: 0, wins: 0, kills: 0, deaths: 0, damage: 0, samples: 0, fkRounds: 0, fkRoundWins: 0, fkRoundSamples: 0 },
   };
   for (const match of matches || []) {
     const log = (match?.roundLog || []).filter((r) => num(r?.round_num, -1) >= 0);
@@ -405,6 +464,13 @@ function sideSplit(matches) {
       row.kills += Math.max(0, num(round.kills, 0));
       row.deaths += Math.max(0, num(round.deaths, 0));
       row.damage += Math.max(0, num(round.damage, 0));
+      if (Number.isFinite(num(round.firstKill, NaN))) {
+        row.fkRoundSamples += 1;
+        if (num(round.firstKill, 0) === 1) {
+          row.fkRounds += 1;
+          if (num(round.is_win, 0) === 1) row.fkRoundWins += 1;
+        }
+      }
       touched = true;
     }
     if (touched) sides.attack.samples += 1, sides.defense.samples += 1;
@@ -415,7 +481,9 @@ function sideSplit(matches) {
     adr: row.rounds ? row.damage / row.rounds : null,
     kpr: row.rounds ? row.kills / row.rounds : null,
     dpr: row.rounds ? row.deaths / row.rounds : null,
-    firstKillRate: null, // 掌瓦没有逐回合首杀，不能按攻守拆。
+    // WeGame 逐回合事件里取每回合首个击杀，才有按攻守拆的首杀数据；没有就留空。
+    firstKillRate: row.fkRoundSamples ? row.fkRounds / row.fkRoundSamples * 100 : null,
+    firstKillWinRate: row.fkRounds ? row.fkRoundWins / row.fkRounds * 100 : null,
   });
   return { attack: finish(sides.attack), defense: finish(sides.defense) };
 }
@@ -500,6 +568,9 @@ function weaponSummary(matches) {
     name: row.name, icon: row.icon, kills: row.kills, damage: row.damage, matches: row.matches,
     // 每武器 ADR = 该武器总伤害 ÷ 有武器数据的对局总回合；死亡数掌瓦没有按武器拆分，不做 KDR。
     adr: row.rounds ? row.damage / row.rounds : null,
+    // 每武器 KPR = 该武器击杀 ÷ 有该武器记录的对局回合；比 ADR 更能说明这把枪的产出。
+    kpr: row.rounds ? row.kills / row.rounds : null,
+    rounds: row.rounds || null,
     kdr: null,
     headshotRate: row.hsKills ? row.hsWeighted / row.hsKills : null,
   })).sort((a, b) => b.kills - a.kills);
@@ -838,7 +909,7 @@ function normalizePlayer(raw, index, context = {}) {
   const hsRaw = firstNumber(raw, ['head_shots_rate', 'headshot_rate', 'headshotPct', 'headshot_percent', 'headshot', 'head_shot_rate', 'hs'], null)
     ?? semanticFind(fields, KEY_HS, (v) => num(v, NaN) >= 0 && num(v, NaN) <= 100);
   const kastRaw = firstNumber(raw, ['kast', 'kast_rate', 'kastValue'], null)
-    ?? semanticFind(fields, KEY_KAST, (v) => num(v, NaN) >= 0 && num(v, NaN) <= 100);
+    ?? semanticFind(fields, KEY_KAST, (v) => validKast(v) !== null);
   const ratingRaw = firstNumber(raw, ['performance_score', 'rating', 'score_rating'], null)
     ?? semanticFind(fields, /(performance.?score|表现评分)/i, (v) => num(v, NaN) >= 0 && num(v, NaN) <= 600);
   const weapons = collectWeaponStats(raw);
@@ -849,7 +920,7 @@ function normalizePlayer(raw, index, context = {}) {
     kills, deaths, assists,
     acs: validAcs(firstNumber(raw, ['score_avg', 'acs', 'combat_score'], null)),
     adr: firstNumber(raw, ['adr', 'damage', 'damage_per_round', 'average_damage_per_round'], null),
-    kast: asPct(kastRaw),
+    kast: validKast(kastRaw),
     hs: asPct(hsRaw),
     rating: ratingRaw === null ? null : Math.round(num(ratingRaw, NaN) * 10) / 10,
     grade: firstString(raw, ['performance_rating'], null),
@@ -935,16 +1006,197 @@ function normalizeScoreboard(raw, context = {}) {
   return players.sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.acs || 0) - (a.acs || 0));
 }
 
+// 段位编号 -> 中文名。国服掌瓦/WeGame 与本项目段位图标统一用 3=黑铁一、5=黑铁三、
+// 6=青铜一、24=神话三、27=辐能战魂 这套（与 rankTierFromText 的 baseMap 一致）。
+// 界面此前直接显示「段位 5」就是没做这层映射。
+const TIER_NAMES = {
+  0: '未定级',
+  3: '黑铁一', 4: '黑铁二', 5: '黑铁三',
+  6: '青铜一', 7: '青铜二', 8: '青铜三',
+  9: '白银一', 10: '白银二', 11: '白银三',
+  12: '黄金一', 13: '黄金二', 14: '黄金三',
+  15: '铂金一', 16: '铂金二', 17: '铂金三',
+  18: '钻石一', 19: '钻石二', 20: '钻石三',
+  21: '超凡一', 22: '超凡二', 23: '超凡三',
+  24: '神话一', 25: '神话二', 26: '神话三', 27: '辐能战魂',
+};
+function rankLabel(tier) {
+  const value = Math.round(Number(tier));
+  if (!Number.isFinite(value) || value <= 0) return '未定级';
+  return TIER_NAMES[value] || (value > 27 ? '辐能战魂' : `段位 ${value}`);
+}
+
+// ---- 击杀 / 死亡热力图 ----
+// WeGame GetRoundDetail 的 events 带坐标。不同版本字段命名不完全一致，这里统一读取；
+// 如果只有击杀者坐标没有受害者坐标，死亡点就沿用该坐标并标记 approximate，
+// 界面必须明确说明「死亡位置为击杀者记录的近似坐标」，不能伪装成受害者真值。
+function coordAt(obj, paths) {
+  for (const path of paths) {
+    const value = path.split('.').reduce((node, key) => (node == null ? null : node[key]), obj);
+    if (value === null || value === undefined || value === '') continue;
+    const number = Number(value);
+    if (Number.isFinite(number)) return number;
+  }
+  return null;
+}
+
+function eventLocations(event) {
+  const killX = coordAt(event, ['killerLocationX', 'killX', 'killerX', 'x', 'killerLocation.x', 'killer.x']);
+  const killY = coordAt(event, ['killerLocationY', 'killY', 'killerY', 'y', 'killerLocation.y', 'killer.y']);
+  const victimX = coordAt(event, [
+    'victimLocationX', 'deathX', 'victimX', 'victimLocation.x',
+    'victim.x', 'victim.location.x', 'deathLocation.x',
+  ]);
+  const victimY = coordAt(event, [
+    'victimLocationY', 'deathY', 'victimY', 'victimLocation.y',
+    'victim.y', 'victim.location.y', 'deathLocation.y',
+  ]);
+  const kill = killX !== null && killY !== null ? { x: killX, y: killY } : null;
+  const trueDeath = victimX !== null && victimY !== null ? { x: victimX, y: victimY } : null;
+  return {
+    kill,
+    death: trueDeath || kill,
+    deathApprox: !trueDeath && Boolean(kill),
+  };
+}
+
+// 从 valorant-api 的 callouts（官方点位真值）推导地图坐标边界。
+// 官方 x/yScalarToAdd 只对部分地图与 callouts 坐标系一致（如幽邃地窟、盐海矿镇），
+// 其余地图（如隐世修所、裂变峡谷）用它会把全部点算到图外。callouts 的 min/max
+// 是每张地图自带的真值范围，按它归一化能让所有官方点位 100% 落在 0..1。
+function mapBounds(mapMeta) {
+  if (!mapMeta) return null;
+  const points = (mapMeta.callouts || [])
+    .map((callout) => callout?.location)
+    .filter((loc) => loc && Number.isFinite(Number(loc.x)) && Number.isFinite(Number(loc.y)));
+  if (points.length < 2) return null;
+  const xs = points.map((loc) => Number(loc.x));
+  const ys = points.map((loc) => Number(loc.y));
+  const xmin = Math.min(...xs);
+  const xmax = Math.max(...xs);
+  const ymin = Math.min(...ys);
+  const ymax = Math.max(...ys);
+  if (xmax <= xmin || ymax <= ymin) return null;
+  const padX = (xmax - xmin) * 0.02;
+  const padY = (ymax - ymin) * 0.02;
+  return { xmin: xmin - padX, xmax: xmax + padX, ymin: ymin - padY, ymax: ymax + padY };
+}
+
+// 把游戏内坐标映射到 0..1 的小地图位置。优先用 callouts 推导的真实边界；
+// 没有 callouts 的地图才回退官方 multiplier 参数；两者都没有就不画点，不猜坐标。
+function mapPoint(x, y, mapMeta) {
+  if (!mapMeta) return null;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  const bounds = mapBounds(mapMeta);
+  let nx;
+  let ny;
+  if (bounds) {
+    nx = (px - bounds.xmin) / (bounds.xmax - bounds.xmin);
+    ny = 1 - (py - bounds.ymin) / (bounds.ymax - bounds.ymin);
+  } else {
+    const mx = Number(mapMeta.xMultiplier);
+    const my = Number(mapMeta.yMultiplier);
+    if (!Number.isFinite(mx) || !Number.isFinite(my) || mx === 0 || my === 0) return null;
+    nx = px * mx + Number(mapMeta.xScalarToAdd || 0);
+    ny = py * my + Number(mapMeta.yScalarToAdd || 0);
+  }
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+  // valorant-api 的 displayIcon 与 callouts/game 坐标差一次反对角翻转：
+  // 不翻转时包点会变成竖向排列，击杀点大量落到地图外的白色区域。
+  // 用官方 callouts 的 A/B/C 区质心对齐 displayIcon 包点后确认此变换。
+  const aligned = bounds ? { x: 1 - ny, y: 1 - nx } : { x: nx, y: ny };
+  // 再按地图朝向旋转成战术板习惯：包点横向、守方在下、攻方在上。
+  return orientPoint(aligned, mapMeta.orientation);
+}
+
+// 小地图整体旋转（顺时针角度以图片视觉方向为准）。点与底图必须用同一个函数，
+// 否则旋转后热力点会和地图错位。orientation 由官方 callouts 的包点/攻守出生点推导。
+function orientPoint(point, orientation) {
+  if (!point) return null;
+  switch (orientation) {
+    case 'cw': return { x: 1 - point.y, y: point.x };
+    case 'ccw': return { x: point.y, y: 1 - point.x };
+    case 'r180': return { x: 1 - point.x, y: 1 - point.y };
+    default: return point;
+  }
+}
+
+// 64x64 小地图遮罩：把落在灰色地图轮廓外的点丢掉，避免热力晕染到白底。
+function maskContains(mask, x, y) {
+  if (!mask || !Array.isArray(mask)) return true;
+  const size = mask.length;
+  if (!size) return true;
+  const col = Math.min(size - 1, Math.max(0, Math.floor(x * size)));
+  const row = String(mask[Math.min(size - 1, Math.max(0, Math.floor(y * size)))]);
+  return row[col] === '1';
+}
+
+function heatmapPoints(matches, {
+  map = null, mapId = null, subject = null, type = 'kill', mapMeta = null, mask = null,
+} = {}) {
+  if (!subject || !mapMeta) return [];
+  const wanted = type === 'death' ? 'death' : 'kill';
+  const points = [];
+  for (const match of matches || []) {
+    if (map && match.map !== map) continue;
+    if (mapId && match.mapId && match.mapId !== mapId) continue;
+    for (const event of match.killEvents || []) {
+      const actor = wanted === 'kill' ? event?.killer : event?.victim;
+      if (!actor || String(actor) !== String(subject)) continue;
+      const locations = eventLocations(event);
+      const source = locations[wanted];
+      if (!source) continue;
+      const point = mapPoint(source.x, source.y, mapMeta);
+      if (!point || !maskContains(mask, point.x, point.y)) continue;
+      points.push({
+        ...point,
+        matchId: match.id,
+        roundNum: Number(event.roundNum ?? -1),
+        approximate: wanted === 'death' && locations.deathApprox,
+      });
+    }
+  }
+  return points;
+}
+
+// 从逐回合击杀事件聚合本人武器击杀数，作为 GetWeapon 失败时的兜底。
+// events[].weaponId 是 valorant-api 的武器 uuid，weaponNames 是 uuid→中文名映射。
+// rounds 传本批事件覆盖的回合数（不是整场回合数，避免只抓到 12 回合却按 24 回合算 KPR）。
+// 只统计 killer === subject 的事件；没有武器名/id 的事件跳过，绝不估算。
+function weaponsFromEvents(events, subject, weaponNames = {}, rounds = null) {
+  if (!subject || !Array.isArray(events)) return [];
+  const byId = new Map();
+  for (const event of events) {
+    if (!event || String(event.killer || '') !== String(subject)) continue;
+    const id = String(event.weaponId || event.weapon || '').trim();
+    if (!id) continue;
+    const name = weaponNames[id] || weaponNames[id.toLowerCase()] || null;
+    if (!name) continue; // 没有名字就不猜，避免 uuid 直接显示成武器名。
+    byId.set(name, (byId.get(name) || 0) + 1);
+  }
+  const roundCount = Number.isFinite(Number(rounds)) && Number(rounds) > 0 ? Number(rounds) : null;
+  return [...byId.entries()]
+    .map(([name, kills]) => ({
+      name, kills, rounds: roundCount,
+      kpr: roundCount ? kills / roundCount : null,
+      icon: null, headshotRate: null, damage: null,
+    }))
+    .sort((a, b) => b.kills - a.kills);
+}
+
 const analytics = {
-  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches,
+  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer,
   summarize, breakdown, breakdownBy, mapAgentBreakdown,
   filterMatches, timeline, kd, kda, winRate, formatDate, relativeDate,
-  competitiveOnly, sampleCounts, sideWinRates, sideSplit, firstKillSummary, weaponSummary,
+  competitiveOnly, sampleCounts, sideWinRates, sideSplit, firstKillSummary, weaponSummary, weaponsFromEvents,
   rateSummary, sameTierBaseline,
   parseStartedAt, isoStartedAt, normalizeMode, normalizeScoreboard,
   estimateAcs, estimateAdr, estimateKast, performanceRating, seasonForStartedAt, seasonLabel,
-  validAcs, collectWeaponStats,
-  SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES,
+  registerSeasonLabels, shortSeasonName, validAcs, validKast, collectWeaponStats,
+  eventLocations, mapBounds, mapPoint, orientPoint, heatmapPoints, maskContains,
+  SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = analytics;

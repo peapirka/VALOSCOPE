@@ -40,7 +40,12 @@ const PAGE_META = {
   agents: ['AGENT ANALYTICS', '英雄分析', '用数据看清，谁才是你的本命英雄。'],
   career: ['CAREER ARCHIVE', '生涯档案', '所有赛季、所有段位，都留在这份档案里。'],
   data: ['DATA & PRIVACY', '数据管理', '连接、备份或清除数据，决定权始终在你。'],
+  about: ['ABOUT', '关于', '版本、免责声明，以及怎么找到作者。'],
 };
+
+// 分析页「全部模式」= 竞技 + 普通 + 极速；乱斗/团队乱斗仍可在对战记录里查，
+// 但不混进 ACS/KD/胜率等分析结论（它们的回合口径不同）。
+const ANALYSIS_MODES = new Set(['competitive', 'unrated', 'swiftplay']);
 
 const state = {
   data: { matches: [], profile: null, isDemo: false, settings: {} },
@@ -52,15 +57,14 @@ const state = {
   matchPage: 1,
   pageSize: 10,
   syncing: false,
-  qrBusy: false,
-  qrGeneration: 0,
-  loginProvider: 'wechat',
+  wegameSyncing: false,
+  heatmapMode: 'kill',
   scoreboards: new Map(),
 };
 
 const assetIndex = { maps: new Map(), agents: new Map() };
 
-// 掌瓦的地图/英雄中文名与官方资料基本一致，但偶有出入（K/O、大小写、空格）。
+// 本地地图/英雄中文名与官方资料基本一致，但偶有出入（K/O、大小写、空格）。
 // 匹配时按 id → 原名 → 归一化名 → 别名依次尝试，任一命中即返回本地图片。
 const MAP_ALIASES = {
   '源工重镇': ['绑定', 'bind'], '亚海悬城': ['亚述', 'ascent'], '霓虹町': ['分裂', 'split'],
@@ -95,19 +99,19 @@ function createPreviewApi() {
   const noopEvent = () => {};
   return {
     getState: async () => clone(preview.data),
-    getAssets: async () => ({ ...clone(preview.assets), ranks: clone(preview.assets.ranks || []) }),
+    getAssets: async () => ({ ...clone(preview.assets), ranks: clone(preview.assets.ranks || []), weapons: clone(preview.assets.weapons || {}) }),
     loadDemo: async () => clone(preview.data),
     resetData: async () => ({ ...clone(preview.data), matches: [], profile: null, isDemo: false }),
     saveSettings: async (patch) => ({ ...(preview.data.settings || {}), ...patch, themeDark: patch.theme === 'light' ? false : true }),
-    startQr: async () => {
-      if (new URLSearchParams(location.search).has('previewhold')) return new Promise(() => {});
-      throw new Error('浏览器预览模式无法扫码，请使用桌面版。');
-    },
-    cancelQr: async () => true,
-    logout: async () => ({ ...clone(preview.data), credential: { linked: false, expired: false, expiresAt: null } }),
-    sync: async () => { throw new Error('浏览器预览模式无法同步，请使用桌面版。'); },
-    enrichDetails: async () => { throw new Error('浏览器预览模式无法补全详情，请使用桌面版。'); },
-    enrichRounds: async () => { throw new Error('浏览器预览模式无法补全攻守数据，请使用桌面版。'); },
+    getInfo: async () => ({ version: '0.0.0', releasesUrl: 'https://github.com/peapirka/VALOSCOPE/releases/latest' }),
+    checkUpdate: async () => ({ current: '0.0.0', latest: null, hasUpdate: false, error: '浏览器预览模式无法检查更新' }),
+    downloadUpdate: async () => { throw new Error('浏览器预览模式无法下载安装包，请使用桌面版。'); },
+    openExternal: async () => false,
+    wegameStartQr: async () => { throw new Error('浏览器预览模式无法扫码，请使用桌面版。'); },
+    wegameCancelQr: async () => true,
+    wegameLogout: async () => ({ ...clone(preview.data), wegameCredential: { linked: false, expired: false, expiresAt: null } }),
+    wegameSyncCareer: async () => { throw new Error('浏览器预览模式无法同步全赛幕，请使用桌面版。'); },
+    wegameSyncBattles: async () => { throw new Error('浏览器预览模式无法同步对局明细，请使用桌面版。'); },
     getScoreboard: async (matchId) => {
       const m = (preview.data.matches || []).find((x) => x.id === matchId);
       return { matchId, players: [], weapons: m?.weapons || [], message: '浏览器预览模式不加载其他玩家战绩。' };
@@ -120,8 +124,9 @@ function createPreviewApi() {
     exportData: async () => { throw new Error('浏览器预览模式无法导出文件，请使用桌面版。'); },
     exportReport: async () => { throw new Error('浏览器预览模式无法生成报告，请使用桌面版。'); },
     minimize: () => {}, maximize: () => {}, close: () => {},
-    onQrCreated: noopEvent, onQrStatus: noopEvent, onSyncProgress: noopEvent, onEnrichProgress: noopEvent,
+    onWegameQrCreated: noopEvent, onWegameQrStatus: noopEvent, onWegameSyncProgress: noopEvent,
     onDataChanged: noopEvent, onSettingsChanged: noopEvent, onThemeChanged: noopEvent, onNotice: noopEvent,
+    onUpdateProgress: noopEvent,
   };
 }
 
@@ -210,29 +215,54 @@ function applyTheme({ theme, dark } = {}) {
   $('#themeQuickLabel').textContent = label;
 }
 
-function toast(message, type = 'success') {
+// 同步链路上任意一层（IPC / 接口 / 本地状态）抛出票据失效，都会走到某处 toast。
+// 不能只弹一句原文：必须在提示上直接给恢复入口，否则用户点完同步就卡住了。
+function isWegameReloginMessage(message) {
+  const text = String(message || '');
+  return /WeGame|wegame|登录|票据|授权|二维码|扫码/.test(text)
+    && /过期|失效|重新扫码|重新授权|续期失败|票据无效/.test(text);
+}
+
+function toast(message, type = 'success', action = null) {
+  if (!action && (type === 'warning' || type === 'error') && isWegameReloginMessage(message)) {
+    action = { label: '重新扫码', onAction: openWegameLogin };
+  }
   const el = document.createElement('div');
   el.className = `toast ${type}`;
-  el.innerHTML = `${icon(type === 'error' ? 'alert' : type === 'warning' ? 'info' : 'check')}<span>${esc(message)}</span>`;
+  const actionHtml = action?.label ? `<button class="toast-action" type="button">${esc(action.label)}</button>` : '';
+  el.innerHTML = `${icon(type === 'error' ? 'alert' : type === 'warning' ? 'info' : 'check')}<span class="toast-message">${esc(message)}</span>${actionHtml}`;
   $('#toastStack').appendChild(el);
   hydrateIcons(el);
-  setTimeout(() => el.remove(), 4200);
+  const button = el.querySelector('.toast-action');
+  if (button) button.addEventListener('click', () => { el.remove(); action.onAction?.(); });
+  setTimeout(() => el.remove(), action ? 9000 : 4200);
+}
+
+function notifyWegameExpired() {
+  toast('WeGame 登录已过期，点「重新扫码」即可恢复同步，已存战绩不会丢失。', 'warning');
 }
 
 function setState(next) {
   state.data = next || state.data;
+  A.registerSeasonLabels(state.data.careerSeasons);
   state.data.matches = Array.isArray(state.data.matches) ? state.data.matches : [];
   renderAll();
 }
 
-function filteredMatches() {
+function filteredMatches(options = {}) {
   const filters = { ...state.filters };
   if (state.page !== 'matches') filters.query = '';
-  return A.filterMatches(state.data.matches, filters);
+  const rows = A.filterMatches(state.data.matches, filters);
+  // 对战记录页展示全部模式；分析页选「全部模式」时按用户口径纳入
+  // 竞技 + 普通 + 极速，乱斗/团队乱斗不混进 ACS/KD 结论。
+  if (options.analysis && filters.mode === 'all') {
+    return rows.filter((match) => ANALYSIS_MODES.has(match.mode));
+  }
+  return rows;
 }
 
 function currentSummary() {
-  return A.summarize(filteredMatches());
+  return A.summarize(filteredMatches({ analysis: true }));
 }
 
 function renderAll() {
@@ -244,25 +274,37 @@ function renderAll() {
   renderAgents();
   renderCareer();
   renderDataPage();
+  renderDataWegameCard();
   updateVisibility();
   hydrateIcons();
 }
 
 function profileAvatar() {
   const profile = state.data.profile;
-  // 只用掌瓦/游戏账号头像；掌瓦没给就显示首字母，不再拿常用英雄头像冒充账号头像。
+  // 只用账号头像；没有头像就显示首字母，不拿常用英雄头像冒充账号头像。
   return profile?.avatar || null;
 }
 
 function renderAccount() {
   const profile = state.data.profile;
-  const linked = state.data.credential?.linked;
+  const wegameLinked = state.data.wegameCredential?.linked && !state.data.wegameCredential?.expired;
   $('#sidebarName').textContent = profile?.gameName || '未连接账号';
-  $('#sidebarRank').textContent = linked ? (profile?.rank || '已连接 · 点击同步') : profile ? (state.data.isDemo ? '示例账号 · 点击连接' : '本地档案 · 点击连接') : '连接掌上无畏契约';
+  $('#sidebarRank').textContent = wegameLinked
+    ? (state.data.matchSource === 'WeGame' ? 'WeGame · 已同步' : 'WeGame · 点击同步')
+    : profile ? (state.data.isDemo ? '示例账号 · 点击连接' : '本地档案 · 点击连接') : '扫码连接 WeGame';
   const avatar = profileAvatar();
-  $('#sidebarAvatar').innerHTML = avatar
-    ? `<img src="${esc(avatar)}" alt="${esc(profile?.gameName || '头像')}"/>`
-    : esc((profile?.gameName || 'S').slice(0, 1).toUpperCase());
+  const host = $('#sidebarAvatar');
+  const initial = esc((profile?.gameName || 'S').slice(0, 1).toUpperCase());
+  host.textContent = '';
+  if (avatar) {
+    const img = document.createElement('img');
+    img.src = avatar;
+    img.alt = profile?.gameName || '头像';
+    img.addEventListener('error', () => { host.textContent = initial; });
+    host.appendChild(img);
+  } else {
+    host.textContent = initial;
+  }
   $('#navMatchCount').textContent = state.data.matches.length;
   $('#localStatus').textContent = state.data.isDemo ? '示例模式 · 数据仅保存在本机' : '数据仅保存在本机';
 }
@@ -278,32 +320,58 @@ async function renderAccountList() {
   const accounts = await api.listAccounts();
   host.innerHTML = accounts.map((account) => `<div class="account-row ${account.active ? 'active' : ''}" data-account="${esc(account.id)}">
     <div class="avatar">${account.avatar ? `<img src="${esc(account.avatar)}" alt=""/>` : esc((account.label || '?').slice(0, 1).toUpperCase())}</div>
-    <div class="account-row-copy"><strong>${esc(account.label)}${account.active ? ' · 当前' : ''}</strong><span>${esc(account.rank || '本地档案')} · ${account.records} 场对局 · ${account.linked ? '已保存登录态' : '未登录'}</span></div>
+    <div class="account-row-copy"><strong>${esc(account.label)}${account.active ? ' · 当前' : ''}</strong><span>${esc(account.rank || '本地档案')} · ${account.records} 场对局 · ${account.wegameLinked ? 'WeGame 已授权' : '未连接 WeGame'}</span></div>
     <div class="account-row-actions">${account.active ? '<span class="pill">使用中</span>' : `<button class="button ghost small" data-switch-account="${esc(account.id)}">切换</button>`}<button class="button ghost small account-delete" data-delete-account="${esc(account.id)}" data-account-label="${esc(account.label)}" title="删除该账号">删除</button></div>
   </div>`).join('');
+  host.querySelectorAll('.avatar img').forEach((img) => {
+    img.addEventListener('error', () => {
+      img.replaceWith(document.createTextNode((img.alt || '?').slice(0, 1).toUpperCase()));
+    });
+  });
   hydrateIcons(host);
 }
 
 function renderFilterOptions() {
   const maps = [...new Set(state.data.matches.map((m) => m.map))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
   const agents = [...new Set(state.data.matches.map((m) => m.agent))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-  const seasons = [...new Set(state.data.matches.map((m) => m.season).filter(Boolean))];
-  seasons.sort((a, b) => String(b).localeCompare(String(a)));
-  fillSelect($('#seasonFilter'), seasons, '全部赛幕', state.filters.season);
+  // 顶部赛幕筛选是唯一入口：既要覆盖对局明细里的 sid，也要覆盖 WeGame 全赛幕汇总的 sid，
+  // 否则生涯页会出现一个没有对局明细可选的空赛幕。
+  const careerSids = (state.data.careerSeasons || []).map((row) => row.sid).filter(Boolean);
+  const seasons = [...new Set([...careerSids, ...state.data.matches.map((m) => m.season).filter(Boolean)])];
+  const order = new Map(careerSids.map((sid, index) => [String(sid), index]));
+  seasons.sort((a, b) => {
+    const ai = order.get(String(a));
+    const bi = order.get(String(b));
+    if (ai !== undefined || bi !== undefined) {
+      if (ai === undefined) return 1;
+      if (bi === undefined) return -1;
+      return ai - bi;
+    }
+    return String(b).localeCompare(String(a));
+  });
+  fillSelect($('#seasonFilter'), seasons, '全部赛幕', state.filters.season, (v) => A.seasonLabel(v));
+  // 生涯页的赛幕筛选放在「全赛幕生涯」卡片内，和顶部筛选栏共用同一个 state.filters.season。
+  fillSelect($('#careerSeasonSelect'), seasons, '全部赛幕', state.filters.season, (v) => A.seasonLabel(v));
   fillSelect($('#mapFilter'), maps, '全部地图', state.filters.map);
   fillSelect($('#agentFilter'), agents, '全部英雄', state.filters.agent);
+  // 模式选项按实际同步到的模式生成，避免出现永远没有数据的空选项。
+  const modes = [...new Set(state.data.matches.map((m) => m.mode).filter(Boolean))]
+    .sort((a, b) => (a === 'competitive' ? -1 : b === 'competitive' ? 1 : String(A.MODE_LABELS[a] || a).localeCompare(String(A.MODE_LABELS[b] || b), 'zh-CN')));
+  $('#modeFilter').innerHTML = '<option value="all">全部模式</option>'
+    + modes.map((mode) => `<option value="${esc(mode)}">${esc(A.MODE_LABELS[mode] || mode)}</option>`).join('');
   $('#rangeFilter').value = String(state.filters.days);
-  $('#modeFilter').value = state.filters.mode;
+  $('#modeFilter').value = modes.includes(state.filters.mode) ? state.filters.mode : 'all';
+  state.filters.mode = $('#modeFilter').value;
   $('#matchSearch').value = state.filters.query;
 }
 
-function fillSelect(select, values, allLabel, selected) {
-  select.innerHTML = `<option value="all">${allLabel}</option>` + values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+function fillSelect(select, values, allLabel, selected, labelFor = (v) => v) {
+  select.innerHTML = `<option value="all">${allLabel}</option>` + values.map((v) => `<option value="${esc(v)}">${esc(labelFor(v))}</option>`).join('');
   select.value = values.includes(selected) ? selected : 'all';
   if (!values.includes(selected) && selected !== 'all') {
     if (select.id === 'mapFilter') state.filters.map = 'all';
     if (select.id === 'agentFilter') state.filters.agent = 'all';
-    if (select.id === 'seasonFilter') state.filters.season = 'all';
+    if (select.id === 'seasonFilter' || select.id === 'careerSeasonSelect') state.filters.season = 'all';
   }
 }
 
@@ -315,8 +383,27 @@ function updateVisibility() {
   $('#demoBanner').hidden = !state.data.isDemo;
 }
 
+// WeGame 单场 KAST 的 kast 字段是 0 占位，拿不到近几场真值。
+// 用户许可的兜底：用当前赛幕（或全赛幕）官方汇总 KAST，并在卡片上写清口径。
+function effectiveKast(summary, matches = []) {
+  if (Number.isFinite(summary?.kast) && summary.kast > 0) {
+    return { value: summary.kast, source: `近 ${summary.samples?.kast || summary.count} 场对局真值`, official: false };
+  }
+  const seasons = Array.isArray(state.data.careerSeasons) ? state.data.careerSeasons : [];
+  const sid = matches.find((m) => m.season)?.season;
+  const row = seasons.find((s) => s.sid === sid) || seasons.find((s) => s.current) || seasons[0];
+  if (row && Number.isFinite(Number(row.kast)) && Number(row.kast) > 0) {
+    return { value: Number(row.kast), source: `${A.seasonLabel(row.sid)} 官方 KAST`, official: true };
+  }
+  const total = state.data.careerTotal;
+  if (Number.isFinite(Number(total?.kast)) && Number(total.kast) > 0) {
+    return { value: Number(total.kast), source: '全赛幕官方 KAST', official: true };
+  }
+  return { value: null, source: 'KAST 暂无真值', official: false };
+}
+
 function renderOverview() {
-  const matches = filteredMatches();
+  const matches = filteredMatches({ analysis: true });
   const s = A.summarize(matches);
   const profile = state.data.profile || {};
   $('#heroRank').textContent = profile.rank || '段位未同步';
@@ -347,30 +434,42 @@ function renderOverview() {
   const baseline = overviewTier ? s.sameTierBaseline?.[overviewTier] : null;
   const ref = (key, digits = 1, unit = '') => baseline && Number.isFinite(baseline[key])
     ? ` · 同段位均值 ${baseline[key].toFixed(digits)}${unit}（${baseline.count} 场）` : '';
-  const kastNote = s.kast === null ? '掌瓦未提供 KAST 真值'
-    : s.kast >= 75 ? `强项 · 交火参与充分${ref('kast', 1, '%')}`
-      : s.kast >= 65 ? `交火参与稳定${ref('kast', 1, '%')}`
-        : `偏低 · 注意补枪与沟通${ref('kast', 1, '%')}`;
+  const kastInfo = effectiveKast(s, matches);
+  const kast = kastInfo.value;
+  // ACS = WeGame 每回合战斗分（performanceScore），几百量级。
+  // 不再展示 statsScore（单场总战斗分，几千）——那不是 ACS，显示成六千多会误导。
+  const kastNote = kast === null ? kastInfo.source
+    : `${kast >= 75 ? '强项 · 交火参与充分' : kast >= 65 ? '交火参与稳定' : '偏低 · 注意补枪与沟通'} · ${kastInfo.source}`;
   const metrics = [
     {
-      label: '战斗评分 / 表现评分', title: 'ACS 战斗评分来自掌瓦列表或记分板真值（按回合加权）；表现评分来自掌瓦记分板真值，综合 ACS/KD/KDA/胜负，两者同为场均输出参考',
-      value: fmt(s.acs, 0), unit: 'ACS', secondary: { value: fmt(s.rating, 0), unit: '评分', title: '表现评分：掌瓦记分板真值' },
-      sub: (s.acsDelta === null ? '场均战斗评分' : `近 5 场 ${s.acsDelta >= 0 ? '+' : ''}${s.acsDelta.toFixed(1)}`) + ref('acs', 0),
-      icon: 'bolt', accent: '#ff4655', cls: s.acsDelta >= 0 ? 'positive' : 'negative', est: s.acsEstimated,
+      label: '表现评分 / ACS', title: '表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS，几百量级）；ACS = 经典平均战斗分，按伤害/击杀/助攻真值派生',
+      value: fmt(s.rating, 0), unit: '评分',
+      secondary: {
+        value: fmt(s.acs, 0), unit: 'ACS',
+        title: 'ACS = 经典平均战斗分，按 WeGame 真值（伤害 + 击杀 110 + 助攻 25 + 多杀 50）÷回合计算，非官方直给',
+      },
+      sub: `${s.samples.rating || 0} 场表现评分真值${s.samples.acs ? ` · ${s.samples.acs} 场 ACS 派生` : ''}${ref('rating', 0)}${s.acsDelta === null ? '' : ` · 较前 5 场${s.acsDelta >= 0 ? '+' : ''}${s.acsDelta.toFixed(1)}`}`,
+      icon: 'bolt', accent: '#ff4655', cls: s.acsDelta >= 0 ? 'positive' : 'negative', est: false,
     },
-    { label: 'KILL / DEATH', title: 'KDR = 击杀÷死亡，与 KD 同口径；K/D 越高代表每次死亡换到的击杀越多', value: fmt(s.kd, 2), unit: 'K/D', sub: `${fmt(s.avgKills, 1)} 击杀 / ${fmt(s.avgDeaths, 1)} 死亡${ref('kdr', 2)}`, icon: 'crosshair', accent: '#5eead4' },
+    {
+      label: 'KDA / KD', title: 'KDA =（击杀 + 助攻）÷死亡；KD = 击杀÷死亡。两项放一起看，助攻价值更清楚',
+      value: fmt(s.kda, 2), unit: 'KDA',
+      secondary: { value: fmt(s.kd, 2), unit: 'KD', title: 'KD = 击杀÷死亡，越高代表每次死亡换到的击杀越多' },
+      sub: `${fmt(s.avgKills, 1)} 击杀 / ${fmt(s.avgDeaths, 1)} 死亡 / ${fmt(s.avgAssists, 1)} 助攻${ref('kda', 2)}`,
+      icon: 'crosshair', accent: '#5eead4',
+    },
     {
       label: 'KPR / DPR', title: 'KPR = 击杀÷回合数，衡量每回合稳定输出；DPR = 死亡÷回合数，越低代表每回合送掉的命越少',
       value: fmt(s.rates?.kpr, 2), unit: 'KPR', secondary: { value: fmt(s.rates?.dpr, 2), unit: 'DPR', title: 'DPR = 死亡÷回合数，越低越好' },
       sub: `${s.rates?.kills ?? 0} 杀 / ${s.rates?.deaths ?? 0} 死 / ${s.rates?.rounds ?? 0} 回合${ref('kpr', 2)}`, icon: 'crosshair', accent: '#7dd3fc',
     },
-    { label: '首杀率', title: '首杀率 = 首杀数÷回合数，首杀数来自掌瓦记分板真值', value: fmt(s.firstKills?.rate, 1), unit: '%', sub: s.firstKills?.samples ? `${s.firstKills.total} 次首杀 / ${s.firstKills.rounds} 回合${ref('firstKillRate', 1, '%')}` : '掌瓦未提供首杀真值', icon: 'target', accent: '#8aa8ff' },
+    { label: '首杀率', title: '首杀率 = 首杀数÷回合数，首杀数来自 WeGame 单场详情真值', value: fmt(s.firstKills?.rate, 1), unit: '%', sub: s.firstKills?.samples ? `${s.firstKills.total} 次首杀 / ${s.firstKills.rounds} 回合${ref('firstKillRate', 1, '%')}` : 'WeGame 未提供首杀真值', icon: 'target', accent: '#8aa8ff' },
     { label: 'WIN RATE', title: '胜率 = 胜场÷（胜场+负场），平局不计入', value: fmt(s.winRate, 0), unit: '%', sub: `${s.count} 场有效统计`, icon: 'trophy', accent: '#e9c46a' },
-    { label: '场均伤害', title: 'ADR = 回合伤害÷回合数，来自掌瓦记分板真值', value: fmt(s.adr, 0), unit: 'ADR', sub: s.adr === null ? '掌瓦未提供，需在详情中补全' : `回合加权 · ${s.samples?.adr ?? 0} 场真值${ref('adr', 0)}`, icon: 'bolt', accent: '#ff9f68' },
-    { label: 'KAST', title: 'KAST = 击杀/助攻/存活/被交易回合占比，掌瓦「选手」回合接口原值', value: fmt(s.kast, 1), unit: '%', sub: kastNote, icon: 'heart', accent: '#65b7ff' },
+    { label: '场均伤害', title: 'ADR = 回合伤害÷回合数，来自 WeGame 单场详情与逐回合真值', value: fmt(s.adr, 0), unit: 'ADR', sub: s.adr === null ? 'WeGame 未提供，需重新同步对局' : `回合加权 · ${s.samples?.adr ?? 0} 场真值${ref('adr', 0)}`, icon: 'bolt', accent: '#ff9f68' },
+    { label: 'KAST', title: `KAST = 击杀/助攻/存活/被交易回合占比。当前口径：${kastInfo.source}${kastInfo.official ? '（WeGame 官方汇总，非单场推算）' : ''}`, value: fmt(kast, 1), unit: '%', sub: kastNote, icon: 'heart', accent: '#65b7ff' },
     {
-      label: '爆头率', title: '爆头率（精准击败）= 爆头击败÷总击败，只取掌瓦记分板真值，缺失不估算',
-      value: fmt(s.hs, 1), unit: '%', sub: s.samples?.hs ? `${s.samples.hs} 场掌瓦真值${ref('hs', 1, '%')}` : '掌瓦未提供爆头率真值，需在详情中补全',
+      label: '爆头率', title: '爆头率（精准击败）= 爆头击败÷总击败，只取 WeGame 单场详情真值，缺失不估算',
+      value: fmt(s.hs, 1), unit: '%', sub: s.samples?.hs ? `${s.samples.hs} 场 WeGame 真值${ref('hs', 1, '%')}` : 'WeGame 未提供爆头率真值，需重新同步对局',
       icon: 'target', accent: '#e9c46a',
     },
   ];
@@ -382,7 +481,7 @@ function renderOverview() {
   }).join('');
 
   renderTrendChart(matches, s);
-  renderRadar(s);
+  renderRadar(s, kastInfo);
   const maps = A.breakdown(matches, 'map').slice(0, 3);
   $('#mapPreview').innerHTML = maps.length ? maps.map((m) => {
     const src = mapAsset(m.name, m.latest?.mapId);
@@ -428,7 +527,7 @@ function renderTrendChart(matches, summary) {
   $$('.chart-switch button').forEach((b) => b.classList.toggle('active', b.dataset.metric === metric));
 }
 
-function renderRadar(s) {
+function renderRadar(s, kastInfo = { value: null, source: 'KAST 暂无真值' }) {
   // 击杀/ACS/KD/KDA 高度相关，信息重复。改用首杀率（真值派生）与 ADR 替换击杀与 KDA，
   // 让雷达图覆盖「开局突破 / 输出 / 生存 / 伤害效率 / 团队结果 / 枪法」六个不同维度。
   const fkRate = s.firstKills?.rate;
@@ -452,9 +551,9 @@ function renderRadar(s) {
   const balanced = axes.filter((a) => a[1] >= .55).length;
   $('#combatTag').textContent = balanced >= 4 ? '均衡型' : axes[0][1] > axes[2][1] ? '突破型' : '枪感型';
   const fkSamples = s.firstKills?.samples || 0;
-  const kast = s.kast;
+  const kast = kastInfo.value;
   const kastReading = kast === null ? 'KAST 暂无真值' : kast >= 75 ? 'KAST 处于强项区间（≥75%），交火参与充分' : kast >= 65 ? 'KAST 稳定，仍有提升空间' : 'KAST 偏低，优先补枪与沟通';
-  $('#combatNote').textContent = `首杀率=首杀数/回合数（${fkSamples} 场真值派生）。${kastReading}；KAST 为掌瓦回合接口原值。`;
+  $('#combatNote').textContent = `首杀率=首杀数/回合数（${fkSamples} 场真值派生）。${kastReading}；KAST 口径：${kastInfo.source}。`;
 }
 
 function resultBadge(outcome) {
@@ -469,9 +568,21 @@ function matchTable(matches, full = true) {
     const agentSrc = agentAsset(m.agent, m.agentId);
     const kd = m.deaths > 0 ? m.kills / m.deaths : m.kills;
     const adrCell = m.adr === null ? '<span style="color:var(--muted-2)">—</span>' : `${fmt(m.adr, 0)}${m.adrEstimated ? '<span class="est-tag">估</span>' : ''}`;
-    return `<tr data-match="${esc(m.id)}"><td>${resultBadge(m.outcome)}</td><td><div class="match-map">${mapSrc ? `<img class="match-map-thumb" src="${mapSrc}" alt=""/>` : '<div class="match-map-thumb"></div>'}<div><strong>${esc(m.map)}</strong><span>${esc(A.formatDate(m.startedAt))}</span></div></div></td><td><div class="agent-cell">${agentSrc ? `<img src="${agentSrc}" alt=""/>` : ''}<span>${esc(m.agent)}</span></div></td><td><span class="pill">${esc(m.modeLabel)}</span></td><td class="kda-cell"><strong>${m.kills}</strong><span> / ${m.deaths} / ${m.assists}</span></td><td class="stat-num">${fmt(kd, 2)}</td><td class="stat-num">${fmt(m.kda || ((m.kills + m.assists) / Math.max(1, m.deaths)), 2)}</td><td>${m.acs === null ? '<span style="color:var(--muted-2)">—</span>' : `<span class="score-badge">${m.acs.toFixed(0)}</span>`}</td>${full ? `<td class="stat-num">${adrCell}</td>` : ''}</tr>`;
+    // 表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS）；
+    // ACS = 经典平均战斗分，按伤害/击杀/助攻真值派生，两者各归其位。
+    const ratingTitle = '表现评分 = WeGame performanceScore（13.06 起取代 ACS，几百量级真值）。';
+    const acsTitle = m.acsEstimated
+      ? 'ACS = 经典平均战斗分，按 WeGame 真值（伤害 + 击杀×110 + 助攻×25 + 多杀×50）÷回合计算，非官方直给。'
+      : 'ACS = WeGame 每回合平均战斗分真值。';
+    const ratingCell = m.rating === null || m.rating === undefined
+      ? '<span style="color:var(--muted-2)">—</span>'
+      : `<span class="score-badge" title="${esc(ratingTitle)}">${Number(m.rating).toFixed(0)}</span>`;
+    const acsCell = m.acs === null || m.acs === undefined
+      ? '<span style="color:var(--muted-2)">—</span>'
+      : `<span class="score-badge" title="${esc(acsTitle)}">${Number(m.acs).toFixed(0)}</span>${m.acsEstimated ? '<span class="est-tag">算</span>' : ''}`;
+    return `<tr data-match="${esc(m.id)}"><td>${resultBadge(m.outcome)}</td><td><div class="match-map">${mapSrc ? `<img class="match-map-thumb" src="${mapSrc}" alt=""/>` : '<div class="match-map-thumb"></div>'}<div><strong>${esc(m.map)}</strong><span>${esc(A.formatDate(m.startedAt))}</span></div></div></td><td><div class="agent-cell">${agentSrc ? `<img src="${agentSrc}" alt=""/>` : ''}<span>${esc(m.agent)}</span></div></td><td><span class="pill">${esc(m.modeLabel)}</span></td><td class="kda-cell"><strong>${m.kills}</strong><span> / ${m.deaths} / ${m.assists}</span></td><td class="stat-num">${fmt(kd, 2)}</td><td class="stat-num">${fmt(m.kda || ((m.kills + m.assists) / Math.max(1, m.deaths)), 2)}</td><td>${ratingCell}</td><td>${acsCell}</td>${full ? `<td class="stat-num">${adrCell}</td>` : ''}</tr>`;
   }).join('');
-  return `<div class="table-wrap"><table><thead><tr><th>结果</th><th>地图 / 时间</th><th>英雄</th><th>模式</th><th>K / D / A</th><th>KD</th><th>KDA</th><th>ACS</th>${full ? '<th>ADR</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>结果</th><th>地图 / 时间</th><th>英雄</th><th>模式</th><th>K / D / A</th><th>KD</th><th>KDA</th><th>表现评分</th><th>ACS</th>${full ? '<th>ADR</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function renderMatches() {
@@ -489,8 +600,117 @@ function renderMatches() {
   $('#allMatchesTable').innerHTML = matchTable(pageRows, true) + `<div class="pagination"><span>共 ${matches.length} 场 · 显示 ${matches.length ? start + 1 : 0}–${Math.min(start + state.pageSize, matches.length)}</span><div class="pagination-buttons"><button data-page-number="${Math.max(1, state.matchPage - 1)}" aria-label="上一页">‹</button>${buttons.join('')}<button data-page-number="${Math.min(pages, state.matchPage + 1)}" aria-label="下一页">›</button></div></div>`;
 }
 
+// ---- 地图击杀 / 死亡热力图 ----
+// 坐标来自 WeGame 逐回合事件，映射参数来自本地 valorant-api 地图素材。
+// 只有真实坐标才画点；没有坐标或没有换算参数时明确留空，不猜位置。
+function mapMetaFor(name, id) {
+  const item = lookupAsset(assetIndex.maps, name, id);
+  return item && Number(item.xMultiplier) !== 0 ? item : null;
+}
+
+function minimapAsset(name, id) {
+  const item = mapMetaFor(name, id);
+  return item ? `../assets/minimaps/${item.uuid}.png` : null;
+}
+
+function heatmapSubjectFor(matches, name) {
+  const match = matches.find((m) => m.map === name) || matches[0];
+  if (!match) return null;
+  if (match.subject || state.data.wegameSubject) return match.subject || state.data.wegameSubject;
+  return match.scoreboard?.find((p) => p.isSelf)?.subject || null;
+}
+
+function heatmapPointsFor(name, id, type) {
+  const meta = mapMetaFor(name, id);
+  if (!meta) return [];
+  const matches = filteredMatches({ analysis: true });
+  return A.heatmapPoints(matches, {
+    map: name, mapId: id || null, subject: heatmapSubjectFor(matches, name), type, mapMeta: meta,
+    mask: meta.minimapMask || null,
+  });
+}
+
+function heatmapBlockHtml(name, id, large = false) {
+  const meta = mapMetaFor(name, id);
+  const src = minimapAsset(name, id);
+  const orient = meta?.orientation && meta.orientation !== 'none' ? meta.orientation : 'none';
+  const points = heatmapPointsFor(name, id, state.heatmapMode);
+  const hasApprox = points.some((p) => p.approximate);
+  const mode = state.heatmapMode;
+  const count = points.length;
+  const note = count
+    ? `${count} 个真实事件坐标${hasApprox ? ' · 死亡点为击杀者记录的近似位置' : ''}`
+    : '当前筛选范围没有坐标数据，同步 WeGame 竞技对局后生成。';
+  return `<div class="heatmap-block${large ? ' large' : ''}" data-map="${esc(name)}" data-map-id="${esc(id || '')}">
+    <div class="heatmap-head"><span>击杀 / 死亡热力图</span><div class="heatmap-switch"><button data-heat="kill" class="${mode === 'kill' ? 'active' : ''}">击杀位置</button><button data-heat="death" class="${mode === 'death' ? 'active' : ''}">死亡位置</button></div></div>
+    <div class="heatmap-stage">${src ? `<img src="${src}" alt="${esc(name)} 小地图" data-orient="${orient}"/>` : ''}<canvas class="heatmap-canvas" width="${large ? 480 : 320}" height="${large ? 480 : 320}"></canvas></div>
+    <div class="heatmap-foot">${esc(note)}</div>
+  </div>`;
+}
+
+const HEAT_STOPS = {
+  kill: [[0, 255, 255, 255], [0.18, 56, 189, 248], [0.42, 74, 222, 128], [0.68, 250, 204, 21], [1, 244, 63, 94]],
+  death: [[0, 255, 255, 255], [0.18, 129, 140, 248], [0.42, 167, 139, 250], [0.68, 56, 189, 248], [1, 244, 114, 182]],
+};
+
+function drawHeatmap(canvas, points, type) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const size = canvas.width;
+  ctx.clearRect(0, 0, size, size);
+  if (!points.length) return;
+  const layer = document.createElement('canvas');
+  layer.width = size;
+  layer.height = size;
+  const lctx = layer.getContext('2d');
+  const radius = size * 0.055;
+  for (const point of points) {
+    const x = point.x * size;
+    const y = point.y * size;
+    const gradient = lctx.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, 'rgba(255,255,255,0.72)');
+    gradient.addColorStop(0.45, 'rgba(255,255,255,0.28)');
+    gradient.addColorStop(1, 'rgba(255,255,255,0)');
+    lctx.globalCompositeOperation = 'lighter';
+    lctx.fillStyle = gradient;
+    lctx.beginPath();
+    lctx.arc(x, y, radius, 0, Math.PI * 2);
+    lctx.fill();
+  }
+  const image = lctx.getImageData(0, 0, size, size);
+  const stops = HEAT_STOPS[type] || HEAT_STOPS.kill;
+  for (let i = 0; i < image.data.length; i += 4) {
+    const alpha = image.data[i + 3];
+    if (!alpha) continue;
+    const t = Math.min(1, alpha / 210);
+    let lo = stops[0];
+    let hi = stops[stops.length - 1];
+    for (let s = 1; s < stops.length; s += 1) {
+      if (t <= stops[s][0]) { lo = stops[s - 1]; hi = stops[s]; break; }
+    }
+    const span = hi[0] - lo[0] || 1;
+    const ratio = (t - lo[0]) / span;
+    image.data[i] = Math.round(lo[1] + (hi[1] - lo[1]) * ratio);
+    image.data[i + 1] = Math.round(lo[2] + (hi[2] - lo[2]) * ratio);
+    image.data[i + 2] = Math.round(lo[3] + (hi[3] - lo[3]) * ratio);
+    image.data[i + 3] = Math.min(225, Math.round(alpha * 0.94));
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function paintHeatmaps(root = document) {
+  $$('.heatmap-block', root).forEach((block) => {
+    const canvas = block.querySelector('canvas');
+    const points = heatmapPointsFor(block.dataset.map, block.dataset.mapId || null, state.heatmapMode);
+    drawHeatmap(canvas, points, state.heatmapMode);
+  });
+}
+
 function renderMaps() {
-  let maps = A.breakdown(filteredMatches(), 'map');
+  const detailView = $('#mapDetailView');
+  if (detailView && !detailView.hidden) closeMapDetail();
+  let maps = A.breakdown(filteredMatches({ analysis: true }), 'map');
   const sort = $('#mapSort').value;
   maps.sort((a, b) => sort === 'winRate' ? b.winRate - a.winRate : sort === 'kd' ? b.kd - a.kd : sort === 'acs' ? (b.acs || 0) - (a.acs || 0) : b.count - a.count);
   $('#mapAnalysis').innerHTML = maps.length ? maps.map((m) => {
@@ -506,12 +726,13 @@ function renderMaps() {
     const sideHtml = sides.samples
       ? `<div class="map-side-bar">${sideRow('进攻', 'atk', sides.attackWinRate, sides.attackRounds || 0)}${sideRow('防守', 'def', sides.defenseWinRate, sides.defenseRounds || 0)}</div>`
       : '<div class="map-analysis-note">攻守胜率：连接账号补全「选手」回合数据后显示。</div>';
-    return `<article class="map-analysis-card" data-map="${esc(m.name)}"><div class="map-analysis-cover">${src ? `<img src="${src}" alt="${esc(m.name)}"/>` : ''}<div class="map-analysis-title"><h3>${esc(m.name)}</h3><span>${m.count} 场 · ${m.wins} 胜 ${m.losses} 负</span></div></div><div class="map-analysis-body"><div class="map-analysis-main"><div><strong>${m.winRate.toFixed(0)}<small style="font-size:12px;color:var(--muted)">%</small></strong><span> 胜率</span></div><span>ACS ${fmt(m.acs, 0)}</span></div>${sideHtml}<div class="map-analysis-stats"><div><span>KD</span><strong>${m.kd.toFixed(2)}</strong></div><div><span>KDA</span><strong>${m.kda.toFixed(2)}</strong></div><div><span>ADR</span><strong>${fmt(m.adr, 0)}</strong></div><div><span>爆头率</span><strong>${fmt(m.hs, 1)}${m.hs === null ? '' : '%'}</strong></div><div><span>首杀/场</span><strong>${m.avgFirstKills === null ? '—' : m.avgFirstKills.toFixed(1)}</strong></div><div><span>首杀胜率</span><strong>${fkWin}</strong></div><div><span>下包/场</span><strong>${m.avgPlants === null ? '—' : m.avgPlants.toFixed(1)}</strong></div><div><span>拆包/场</span><strong>${m.avgDefuses === null ? '—' : m.avgDefuses.toFixed(1)}</strong></div><div><span>总回合</span><strong>${m.totalRounds === null ? '—' : m.totalRounds}</strong></div></div></div></article>`;
+    const heatCount = heatmapPointsFor(m.name, m.latest?.mapId, 'kill').length;
+    return `<article class="map-analysis-card" data-map="${esc(m.name)}"><div class="map-analysis-cover">${src ? `<img src="${src}" alt="${esc(m.name)}"/>` : ''}<div class="map-analysis-title"><h3>${esc(m.name)}</h3><span>${m.count} 场 · ${m.wins} 胜 ${m.losses} 负</span></div></div><div class="map-analysis-body"><div class="map-analysis-main"><div><strong>${m.winRate.toFixed(0)}<small style="font-size:12px;color:var(--muted)">%</small></strong><span> 胜率</span></div><span>ACS ${fmt(m.acs, 0)}</span></div>${sideHtml}<div class="map-analysis-stats"><div><span>KD</span><strong>${m.kd.toFixed(2)}</strong></div><div><span>KDA</span><strong>${m.kda.toFixed(2)}</strong></div><div><span>ADR</span><strong>${fmt(m.adr, 0)}</strong></div><div><span>爆头率</span><strong>${fmt(m.hs, 1)}${m.hs === null ? '' : '%'}</strong></div><div><span>首杀/场</span><strong>${m.avgFirstKills === null ? '—' : m.avgFirstKills.toFixed(1)}</strong></div><div><span>首杀胜率</span><strong>${fkWin}</strong></div><div><span>下包/场</span><strong>${m.avgPlants === null ? '—' : m.avgPlants.toFixed(1)}</strong></div><div><span>拆包/场</span><strong>${m.avgDefuses === null ? '—' : m.avgDefuses.toFixed(1)}</strong></div><div><span>总回合</span><strong>${m.totalRounds === null ? '—' : m.totalRounds}</strong></div></div><div class="map-card-cta"><span>${heatCount ? `${heatCount} 个击杀热点` : '暂无热力点'}</span><b>查看热力图与详细数据 →</b></div></div></article>`;
   }).join('') : '<div class="panel" style="padding:40px;color:var(--muted);grid-column:1/-1;text-align:center">当前筛选范围还没有地图数据。</div>';
 }
 
 function renderAgents() {
-  let agents = A.breakdown(filteredMatches(), 'agent');
+  let agents = A.breakdown(filteredMatches({ analysis: true }), 'agent');
   const sort = $('#agentSort').value;
   agents.sort((a, b) => sort === 'winRate' ? b.winRate - a.winRate : sort === 'kd' ? b.kd - a.kd : sort === 'acs' ? (b.acs || 0) - (a.acs || 0) : b.count - a.count);
   $('#agentAnalysis').innerHTML = agents.length ? `<div class="table-wrap"><table class="agent-performance"><thead><tr><th>英雄</th><th>场次</th><th>胜率</th><th>胜 / 负</th><th>KD</th><th>KDA</th><th>ACS</th><th>爆头率</th></tr></thead><tbody>${agents.map((a) => {
@@ -530,6 +751,7 @@ const CAREER_TREND_METRICS = {
   kd: { label: 'KD', color: '#5eead4', digits: 2, suffix: '', fromSummary: (s) => s.kd },
   winRate: { label: '胜率', color: '#e9c46a', digits: 0, suffix: '%', fromSummary: (s) => s.winRate },
   fkr: { label: '首杀率', color: '#8aa8ff', digits: 1, suffix: '%', fromSummary: (s) => s.firstKills?.rate },
+  kast: { label: 'KAST', color: '#8aa8ff', digits: 1, suffix: '%', fromSummary: (s) => s.kast },
 };
 
 // 返回每个赛幕的汇总数据点（只对有真值的赛幕给值），供曲线和报告共用。
@@ -552,6 +774,51 @@ function careerSeasonPoints(matches, metric) {
       };
     })
     .sort((a, b) => String(a.start || '').localeCompare(String(b.start || '')));
+}
+
+// WeGame 赛幕真值 -> 走势图数据点，直接反映全赛幕汇总。
+function wegameTrendPoints(metric) {
+  let seasons = Array.isArray(state.data.careerSeasons) ? state.data.careerSeasons : [];
+  // 赛幕筛选统一作用于全赛幕卡片、走势和分赛幕数据，保持三处口径一致。
+  const selected = state.filters.season;
+  if (selected && selected !== 'all' && seasons.some((row) => row.sid === selected)) {
+    seasons = seasons.filter((row) => row.sid === selected);
+  }
+  const conf = CAREER_TREND_METRICS[metric] || CAREER_TREND_METRICS.acs;
+  const map = {
+    acs: (r) => r.acs,
+    adr: (r) => r.damageAvg,
+    rating: (r) => null, // WeGame 不提供表现评分，留空不估算
+    hs: (r) => r.headshotRate,
+    kast: (r) => r.kast,
+    kd: (r) => r.kda,
+    winRate: (r) => r.winrate,
+    fkr: (r) => r.firstKills, // WeGame 只给首杀数，非首杀率，留空
+  };
+  const read = map[metric] || (() => null);
+  return seasons.slice().reverse().map((row) => {
+    const value = read(row);
+    return {
+      id: row.sid, label: A.seasonLabel(row.sid), count: row.games || 0,
+      wins: row.wins || 0, losses: row.games ? row.games - (row.wins || 0) : 0,
+      value: Number.isFinite(Number(value)) && value !== null ? Number(value) : null,
+      samples: {},
+    };
+  });
+}
+
+// x 轴赛幕名统一用短标签（V26第六幕），水平排列、字号收到 8px；
+// 赛幕太多时按间距自动隔点显示，保证不倾斜、不截断、不叠字。
+function seasonAxisLabels(points, xAt, bottom) {
+  if (!points.length) return '';
+  const spacing = points.length > 1 ? xAt(1) - xAt(0) : 0;
+  const step = spacing < 46 ? Math.ceil(46 / Math.max(1, spacing)) : 1;
+  return points.map((point, index) => {
+    if (index % step !== 0 && index !== points.length - 1) return '';
+    const x = xAt(index).toFixed(1);
+    const label = String(point.label || A.seasonLabel(point.id) || '').replace(/\s+/g, '');
+    return `<text x="${x}" y="${bottom}" text-anchor="middle" fill="#7c8798" font-size="8">${esc(label)}</text>`;
+  }).join('');
 }
 
 // 一条折线贯穿各赛幕。缺失真值的赛幕跳过该点、不连线、不补值。
@@ -581,8 +848,8 @@ function careerTrendSvg(points, metric) {
   const avgLine = `<line x1="${L}" y1="${avgY.toFixed(1)}" x2="${W - R}" y2="${avgY.toFixed(1)}" stroke="${conf.color}" stroke-opacity=".3" stroke-dasharray="4 4"/><text x="${W - R}" y="${(avgY - 4).toFixed(1)}" text-anchor="end" fill="${conf.color}" font-size="9">均值 ${avg.toFixed(conf.digits)}${conf.suffix}</text>`;
   const dots = coords.map((c, i) => `<circle cx="${c[0].toFixed(1)}" cy="${c[1].toFixed(1)}" r="3.4" fill="${conf.color}" stroke="#151d29" stroke-width="1.6"><title>${esc(valid[i].label)} · ${valid[i].value.toFixed(conf.digits)}${conf.suffix} · ${valid[i].wins}胜${valid[i].losses}负 · ${valid[i].count}场</title></circle>`).join('');
   const valueLabels = coords.map((c, i) => `<text x="${c[0].toFixed(1)}" y="${(c[1] - 9).toFixed(1)}" text-anchor="middle" fill="#c7d0dc" font-size="9">${valid[i].value.toFixed(conf.digits)}${conf.suffix}</text>`).join('');
-  const xLabels = points.map((p, i) => `<text x="${xAt(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#7c8798" font-size="9">${esc(p.label)}</text>`).join('');
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${conf.color}" stop-opacity=".22"/><stop offset="1" stop-color="${conf.color}" stop-opacity="0"/></linearGradient></defs>${grid}${area ? `<path d="${area}" fill="url(#${gid})"/>` : ''}${avgLine}<path d="${line}" fill="none" stroke="${conf.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}${valueLabels}${xLabels}</svg>`;
+  const xLabels = seasonAxisLabels(points, xAt, H - 6);
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${conf.color}" stop-opacity=".22"/><stop offset="1" stop-color="${conf.color}" stop-opacity="0"/></linearGradient></defs>${grid}${area ? `<path d="${area}" fill="url(#${gid})"/>` : ''}${avgLine}<path d="${line}" fill="none" stroke="${conf.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}${valueLabels}${xLabels}</svg>`;
 }
 
 // 双曲线：两条线各自按自身量纲归一化，只看方向；滚动均值窗口=3 个赛幕，平滑但不补缺失真值。
@@ -612,9 +879,9 @@ function careerDualTrendSvg(seriesA, seriesB) {
   const a = drawSeries(seriesA), b = drawSeries(seriesB);
   if (!a.lines && !b.lines) return '<div class="trend-empty">当前没有可绘制的赛幕真值数据</div>';
   const grid = [0, .5, 1].map((r) => `<line x1="${L}" y1="${T + r * (H - T - B)}" x2="${W - R}" y2="${T + r * (H - T - B)}" stroke="rgba(255,255,255,.06)" stroke-dasharray="3 5"/>`).join('');
-  const xLabels = labels.map((label, i) => `<text x="${(labels.length > 1 ? L + i * (W - L - R) / (labels.length - 1) : (W - L - R) / 2 + L).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#7c8798" font-size="9">${esc(label)}</text>`).join('');
+  const xLabels = seasonAxisLabels(seriesA.points, (i) => labels.length > 1 ? L + i * (W - L - R) / (labels.length - 1) : (W - L - R) / 2 + L, H - 6);
   const legend = [seriesA, seriesB].map((s) => `<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:12px;height:2px;background:${s.conf.color};display:inline-block"></i>${s.conf.label}</span>`).join('');
-  return `<div class="chart-legend" style="margin-bottom:4px">${legend}<span style="margin-left:auto">虚线=3 赛幕滚动均值</span></div><svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none">${grid}${a.lines}${b.lines}${a.dots}${b.dots}${xLabels}</svg>`;
+  return `<div class="chart-legend" style="margin-bottom:4px">${legend}<span style="margin-left:auto">虚线=3 赛幕滚动均值</span></div><svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="xMidYMid meet">${grid}${a.lines}${b.lines}${a.dots}${b.dots}${xLabels}</svg>`;
 }
 
 function renderCareerTrends(matches, seasons) {
@@ -622,37 +889,79 @@ function renderCareerTrends(matches, seasons) {
   if (!host) return;
   const metric = state.careerTrendMetric;
   const conf = CAREER_TREND_METRICS[metric] || CAREER_TREND_METRICS.acs;
-  if (!matches.length) {
-    host.innerHTML = '<div class="panel" style="padding:28px;text-align:center;color:var(--muted)">暂无竞技对局，跨赛幕走势将在同步战绩后显示。</div>';
+  // 优先用 WeGame 全赛幕竞技真值；没同步全赛幕时回退已同步的竞技对局明细。
+  const wegameSeasons = Array.isArray(state.data.careerSeasons) ? state.data.careerSeasons : [];
+  const useWegame = wegameSeasons.length > 0;
+  if (!useWegame && !matches.length) {
+    host.innerHTML = '<div class="panel" style="padding:28px;text-align:center;color:var(--muted)">暂无赛幕数据。同步 WeGame 全赛幕与对局后显示走势。</div>';
     return;
   }
-  const points = careerSeasonPoints(matches, metric);
+  const points = useWegame ? wegameTrendPoints(metric) : careerSeasonPoints(matches, metric);
+  const dualPoints = (key) => (useWegame ? wegameTrendPoints(key) : careerSeasonPoints(matches, key));
   const covered = points.filter((p) => typeof p.value === 'number' && Number.isFinite(p.value)).length;
   const first = points.find((p) => typeof p.value === 'number' && Number.isFinite(p.value));
   const last = [...points].reverse().find((p) => typeof p.value === 'number' && Number.isFinite(p.value));
   const delta = first && last && first !== last && first.value ? ((last.value - first.value) / Math.abs(first.value) * 100) : null;
   const deltaText = delta === null ? '' : `<span class="pill" style="color:${delta >= 0 ? 'var(--cyan)' : '#ff7a86'}">${delta >= 0 ? '↑' : '↓'} ${Math.abs(delta).toFixed(0)}% 跨赛幕</span>`;
+  const sourceNote = useWegame ? 'WeGame 全赛幕竞技真值' : 'WeGame 已同步竞技对局';
+  const secondMetric = useWegame ? 'kast' : 'fkr';
   host.innerHTML = `<article class="panel season-trend-card">
-    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>每个点代表一个赛幕${covered < points.length ? ` · ${points.length - covered} 个赛幕缺真值，留空不补` : ''}</span></div>${deltaText}</div>
+    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>来源：${sourceNote} · 每个点代表一个赛幕${covered < points.length ? ` · ${points.length - covered} 幕缺真值，留空不补` : ''}</span></div>${deltaText}</div>
     <div class="season-trend-chart career-cross-chart">${careerTrendSvg(points, metric)}</div>
     <div class="season-trend-foot">${points.map((p) => `<div><span>${esc(p.label)}</span><strong>${typeof p.value === 'number' && Number.isFinite(p.value) ? p.value.toFixed(conf.digits) + conf.suffix : '—'}</strong><small>${p.count} 场</small></div>`).join('')}</div>
   </article>
   <article class="panel season-trend-card">
     <div class="season-trend-head"><div><h3>输出曲线 · ACS + ADR</h3><span>两条线按各自量纲归一化，只看方向；虚线为 3 赛幕滚动均值</span></div></div>
     <div class="season-trend-chart career-cross-chart">${careerDualTrendSvg(
-      { points: careerSeasonPoints(matches, 'acs'), conf: CAREER_TREND_METRICS.acs },
-      { points: careerSeasonPoints(matches, 'adr'), conf: CAREER_TREND_METRICS.adr })}</div>
+      { points: dualPoints('acs'), conf: CAREER_TREND_METRICS.acs },
+      { points: dualPoints('adr'), conf: CAREER_TREND_METRICS.adr })}</div>
   </article>
   <article class="panel season-trend-card">
-    <div class="season-trend-head"><div><h3>枪法曲线 · 爆头率 + 首杀率</h3><span>首杀率=首杀数÷回合数，只用掌瓦真值；无真值的赛幕留空不补</span></div></div>
+    <div class="season-trend-head"><div><h3>枪法曲线 · 爆头率 + ${useWegame ? 'KAST' : '首杀率'}</h3><span>${useWegame ? 'WeGame 全赛幕真值；无真值的赛幕留空不补' : '首杀率=首杀数÷回合数，只用 WeGame 真值；无真值的赛幕留空不补'}</span></div></div>
     <div class="season-trend-chart career-cross-chart">${careerDualTrendSvg(
-      { points: careerSeasonPoints(matches, 'hs'), conf: CAREER_TREND_METRICS.hs },
-      { points: careerSeasonPoints(matches, 'fkr'), conf: CAREER_TREND_METRICS.fkr })}</div>
+      { points: dualPoints('hs'), conf: CAREER_TREND_METRICS.hs },
+      { points: dualPoints(secondMetric), conf: CAREER_TREND_METRICS[secondMetric] })}</div>
   </article>`;
   $$('#careerTrendSwitch button').forEach((b) => b.classList.toggle('active', b.dataset.metric === metric));
 }
 
+function renderWegameSection() {
+  const badge = $('#wegameBadge');
+  const panel = $('#wegamePanel');
+  const connectBtn = $('#wegameConnectBtn');
+  const syncBtn = $('#wegameSyncBtn');
+  const disconnectBtn = $('#wegameDisconnectBtn');
+  const hint = $('#wegameHint');
+  const seasonsBox = $('#wegameSeasons');
+  if (!badge || !panel) return;
+  const linked = Boolean(state.data.wegameCredential?.linked);
+  const expired = Boolean(state.data.wegameCredential?.expired);
+  badge.textContent = linked ? (expired ? '票据已过期' : '已连接 · WeGame') : '未连接';
+  badge.classList.toggle('live', linked && !expired);
+  // 过期时直接给出重新扫码入口，不必先断开；新码授权会覆盖旧票据，本机数据保留。
+  connectBtn.hidden = linked && !expired;
+  connectBtn.textContent = expired ? '重新扫码授权' : '扫码连接 WeGame';
+  syncBtn.hidden = !linked;
+  disconnectBtn.hidden = !linked;
+  hint.textContent = linked
+    ? `已授权 WeGame 账号，可逐赛幕读取官方汇总真值，覆盖全部历史赛季。${expired ? '票据已过期，点「重新扫码授权」覆盖旧票据即可，已同步数据不会丢失。' : ''}`
+    : '扫码连接 WeGame 后，可逐赛幕读取场次、胜率、KDA、ACS、KAST、爆头率、首杀与当前/最高段位，并同步全部模式的对局明细。';
+  const seasons = Array.isArray(state.data.careerSeasons) ? state.data.careerSeasons : [];
+  // 全赛幕逐幕段位/场次卡片已按用户要求移除：生涯总量看下方「生涯总数据」，
+  // 逐幕走势与分幕数据看更下方的两张板块，避免筛选栏下方重复堆一大摞卡片。
+  // 这里只保留一句同步状态提示，连接/同步入口仍在上方 wegame-intro。
+  if (!seasonsBox) return;
+  const stamp = state.data.careerSyncedAt ? A.formatDate(state.data.careerSyncedAt) : '';
+  const failures = Array.isArray(state.data.careerFailures) ? state.data.careerFailures : [];
+  const legacyNote = state.data.careerQueue && state.data.careerQueue !== 'competitive'
+    ? ' · 当前为旧版全模式数据，请重新同步竞技。' : '';
+  seasonsBox.innerHTML = seasons.length
+    ? `<div class="wegame-season-note">已同步 ${seasons.length} 个赛幕 · 仅竞技模式${stamp ? ` · 更新于 ${esc(stamp)}` : ''}${failures.length ? ` · ${failures.length} 幕无竞技场次` : ''}${legacyNote}。逐幕数据见下方走势与分赛幕数据。</div>`
+    : '';
+}
+
 function renderCareer() {
+  renderWegameSection();
   // 生涯档案只按竞技模式统计：乱斗/极速/斗牛的 score_avg 不是 ACS，
   // 混进来会把 ADR、ACS、评分全部带偏。
   const allMatches = state.data.matches;
@@ -660,19 +969,9 @@ function renderCareer() {
   const s = A.summarize(matches);
   const samples = s.samples || {};
   const pctText = (value, digits = 1) => (value === null || value === undefined ? '—' : `${Number(value).toFixed(digits)}%`);
+  // 顶部 CAREER PROFILE 段位卡已移除；段位仍用于同段位均值基线，故保留 tier 派生。
   const profile = state.data.profile || {};
   const tier = rankTierFromText(profile.rank, profile.rankTier);
-  const rankSrc = rankAsset(tier);
-  $('#careerRankEmblem').className = `rank-emblem large ${rankTierClass(tier)}`;
-  $('#careerRankEmblem').innerHTML = rankSrc
-    ? `<img src="${rankSrc}" alt="${esc(profile.rank || '段位图标')}"/>`
-    : icon('trophy');
-  $('#careerRank').textContent = profile.rank || '段位未同步';
-  $('#careerMeta').textContent = `${profile.gameName || '未连接账号'} · ${profile.region || '国服'} · 等级 ${profile.level || '—'}`;
-  $('#careerBadges').innerHTML = [
-    ['竞技对局', matches.length], ['胜场', s.wins], ['负场', s.losses],
-    ['胜率', matches.length ? `${s.winRate.toFixed(0)}%` : '—'], ['最高连胜', s.streak || 0],
-  ].map(([label, value]) => `<div class="career-badge"><span>${label}</span><strong>${value}</strong></div>`).join('');
 
   const sampleText = (key) => (samples[key] !== undefined
     ? `${samples[key]} 场有真值 / ${matches.length} 场竞技`
@@ -682,23 +981,38 @@ function renderCareer() {
   const baseNote = (key, digits = 1, unit = '') => baseline && Number.isFinite(baseline[key])
     ? ` · 同段位均值 ${baseline[key].toFixed(digits)}${unit}` : '';
   const kastRead = s.kast === null ? '' : s.kast >= 75 ? ' · 强项' : s.kast < 65 ? ' · 需提升' : '';
+  // 生涯总数据优先用 WeGame 全赛幕竞技汇总（与上方各赛幕数据同源），
+  // 让「分赛幕 -> 生涯总量」联动；WeGame 没给的指标回退已同步的竞技对局明细。
+  const careerTotal = state.data.careerTotal;
+  const useTotal = careerTotal && Number(careerTotal.games) > 0;
+  const totalText = (key, digits, suffix = '') => (useTotal && Number.isFinite(Number(careerTotal[key]))
+    ? `${Number(careerTotal[key]).toFixed(digits)}${suffix}` : null);
+  const fromTotal = (label, key, digits, unit, fallback, icon, accent, extra = '') => {
+    const text = totalText(key, digits);
+    if (text !== null) return { label, value: text, unit, icon, accent, note: `全赛幕竞技 ${careerTotal.games} 场（WeGame）`, extra: '' };
+    return { label, value: fallback.value, unit, icon, accent, sample: fallback.sample, extra };
+  };
   const metrics = [
-    { label: '战斗评分 ACS', value: fmt(s.acs, 0), unit: 'ACS', icon: 'bolt', accent: '#ff4655', sample: 'acs', extra: baseNote('acs', 0) },
-    { label: 'K/D', value: fmt(s.kd, 2), unit: '', icon: 'crosshair', accent: '#5eead4', extra: baseNote('kdr', 2) },
-    { label: 'KPR', value: fmt(s.rates?.kpr, 2), unit: '杀/回合', icon: 'crosshair', accent: '#7dd3fc', extra: baseNote('kpr', 2) },
-    { label: 'DPR', value: fmt(s.rates?.dpr, 2), unit: '死/回合', icon: 'heart', accent: '#fb7185', extra: baseNote('dpr', 2) },
-    { label: '胜率', value: matches.length ? fmt(s.winRate, 0) : '—', unit: '%', icon: 'trophy', accent: '#e9c46a', extra: baseNote('winRate', 0, '%') },
-    { label: 'ADR', value: fmt(s.adr, 0), unit: '', icon: 'bolt', accent: '#ff9f68', sample: 'adr', extra: baseNote('adr', 0) },
-    { label: 'KAST', value: fmt(s.kast, 1), unit: s.kast === null ? '' : '%', icon: 'heart', accent: '#65b7ff', sample: 'kast', extra: kastRead + baseNote('kast', 1, '%') },
-    { label: '爆头率', value: fmt(s.hs, 1), unit: '%', icon: 'skull', accent: '#e9c46a', sample: 'hs', extra: baseNote('hs', 1, '%') },
+    fromTotal('战斗评分 ACS', 'acs', 0, 'ACS', { value: fmt(s.acs, 0), sample: 'acs' }, 'bolt', '#ff4655', baseNote('acs', 0)),
+    fromTotal('K/D', 'kda', 2, '', { value: fmt(s.kd, 2) }, 'crosshair', '#5eead4', baseNote('kdr', 2)),
+    { label: 'KPR', value: fmt(s.rates?.kpr, 2), unit: '杀/回合', icon: 'crosshair', accent: '#7dd3fc', note: `${matches.length} 场竞技样本`, extra: baseNote('kpr', 2) },
+    { label: 'DPR', value: fmt(s.rates?.dpr, 2), unit: '死/回合', icon: 'heart', accent: '#fb7185', note: `${matches.length} 场竞技样本`, extra: baseNote('dpr', 2) },
+    fromTotal('胜率', 'winRate', 0, '%', { value: matches.length ? fmt(s.winRate, 0) : '—' }, 'trophy', '#e9c46a', baseNote('winRate', 0, '%')),
+    fromTotal('ADR', 'damageAvg', 0, '', { value: fmt(s.adr, 0), sample: 'adr' }, 'bolt', '#ff9f68', baseNote('adr', 0)),
+    fromTotal('KAST', 'kast', 1, careerTotal && Number.isFinite(Number(careerTotal.kast)) ? '%' : '', { value: fmt(s.kast, 1), sample: 'kast' }, 'heart', '#65b7ff', kastRead + baseNote('kast', 1, '%')),
+    fromTotal('爆头率', 'headshotRate', 1, '%', { value: fmt(s.hs, 1), sample: 'hs' }, 'skull', '#e9c46a', baseNote('hs', 1, '%')),
   ];
+  const careerNote = useTotal
+    ? `全赛幕竞技 ${careerTotal.games} 场 · ${careerTotal.seasons || 0} 幕（WeGame）`
+    : '仅竞技模式 · WeGame 已同步对局';
+  const totalNoteEl = $('#careerTotalNote');
+  if (totalNoteEl) totalNoteEl.textContent = careerNote;
   $('#careerMetricGrid').innerHTML = metrics.map((m) => `<article class="metric-card" style="--accent:${m.accent}"><div class="metric-top"><span title="${esc(m.title || '')}">${m.label}${m.est ? '<span class="est-tag">估算</span>' : ''}</span>${icon(m.icon)}</div><div class="metric-value">${m.value}<small>${m.unit}</small></div><div class="metric-sub">${m.note || (m.sample ? sampleText(m.sample) : sampleText('count'))}${m.extra || ''}</div></article>`).join('');
 
   const seasons = s.seasons || [];
   renderCareerTrends(matches, seasons);
   const notice = '<div class="panel" style="padding:12px 16px;margin-bottom:14px;color:var(--muted);font-size:12px;line-height:1.7">'
-    + '口径：<strong style="color:var(--text)">仅竞技模式</strong>，与掌瓦生涯数据一致。掌瓦战绩接口自己标注「仅记录 2 个月内的战绩」，'
-    + '所以这里只能覆盖当前与上一个赛幕；更早赛幕无法从该接口取得，不做估算。KAST 来自掌瓦「选手」回合接口真值，缺失时留「—」。同段位均值只取本人历史中记分板返回的真实段位分组（≥3 场），不是全服平均；样本不足不显示参考线。KDR=击杀÷死亡，KPR=击杀÷回合，DPR=死亡÷回合，均由真值直接派生。'
+    + '口径：<strong style="color:var(--text)">仅竞技模式</strong>，全部来自 WeGame。全赛幕汇总覆盖全部历史赛季；对局明细按游标翻页抓取近 60 天的全部模式，分析页只取竞技。KAST 单场不提供，按当前赛幕官方值兜底并标注；缺失项留「—」不估算。同段位均值只取本人历史中真实段位分组（≥3 场），不是全服平均。KDR=击杀÷死亡，KPR=击杀÷回合，DPR=死亡÷回合，均由真值直接派生。'
     + '</div>';
   $('#careerSeasons').innerHTML = notice + (seasons.length ? seasons.map((row) => {
     const st = row.summary;
@@ -710,12 +1024,29 @@ function renderCareer() {
     ].map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div><div class="season-card-foot" style="margin-top:10px;color:var(--muted);font-size:11px">ADR 有 ${rowSamples.adr || 0} 场真值 · ACS 有 ${rowSamples.acs || 0} 场真值 · KAST 有 ${rowSamples.kast || 0} 场真值</div></article>`;
   }).join('') : '<div class="panel" style="padding:34px;text-align:center;color:var(--muted)">当前同步范围内还没有竞技对局。可在「数据管理」点击「立即同步」拉取近 2 个月战绩。</div>');
 
+  // 段位记录按年份横排：一行 = 一年，格子 = 该年各赛幕段位，避免竖着罗列浪费空间。
   const history = state.data.rankHistory || [];
-  $('#careerRankHistory').innerHTML = history.length ? `<div class="table-wrap"><table><thead><tr><th>记录时间</th><th>段位</th><th>赛幕</th></tr></thead><tbody>${history.slice().reverse().map((h) => {
-    const hTier = rankTierFromText(h.rank, h.rankTier);
-    const src = rankAsset(hTier);
-    return `<tr class="rank-history-row"><td>${esc(A.formatDate(h.at))}</td><td><div style="display:flex;align-items:center;gap:10px">${src ? `<img src="${src}" alt=""/>` : ''}<strong>${esc(h.rank)}</strong></div></td><td>${esc(A.seasonLabel(h.season))}</td></tr>`;
-  }).join('')}</tbody></table></div>` : `<div style="padding:28px;text-align:center;color:var(--muted);font-size:11px">当前段位：<strong style="color:var(--text)">${esc(profile.rank || '未同步')}</strong>。每次同步战绩时会自动记录当前段位，形成历史档案。</div>`;
+  if (history.length) {
+    const byYear = new Map();
+    for (const h of history.slice().reverse()) {
+      // WeGame 段位记录的 at 是同步时间，不是赛幕年份；
+      // 优先从 seasonName（如「2025赛季 第六幕」）取年份，避免 2025 段位被归到 2026。
+      const matched = String(h.seasonName || '').match(/(20\d{2})/);
+      const year = matched ? matched[1] : String(new Date(h.at || Date.now()).getFullYear());
+      if (!byYear.has(year)) byYear.set(year, []);
+      byYear.get(year).push(h);
+    }
+    const cell = (h) => {
+      const hTier = rankTierFromText(h.rank, h.rankTier);
+      const src = rankAsset(hTier);
+      const name = hTier > 0 ? A.rankLabel(hTier) : (h.rank || '未定级');
+      const seasonText = h.seasonName || A.seasonLabel(h.season) || A.formatDate(h.at);
+      return `<div class="rank-year-cell"><span>${esc(seasonText)}</span><div class="rank-year-badge">${src ? `<img src="${src}" alt=""/>` : ''}<strong>${esc(name)}</strong></div>${h.source === 'WeGame' ? '<span class="est-tag">WeGame</span>' : ''}</div>`;
+    };
+    $('#careerRankHistory').innerHTML = [...byYear.entries()].map(([year, rows]) => `<div class="rank-year-row"><div class="rank-year-label"><strong>${esc(year)}</strong><span>${rows.length} 条记录</span></div><div class="rank-year-track">${rows.map(cell).join('')}</div></div>`).join('');
+  } else {
+    $('#careerRankHistory').innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted);font-size:11px">当前段位：<strong style="color:var(--text)">${esc(profile.rank || '未同步')}</strong>。每次同步战绩时会自动记录当前段位，形成历史档案。</div>`;
+  }
 }
 
 const FONT_SCALES = ['small', 'normal', 'large', 'xlarge'];
@@ -734,28 +1065,144 @@ function previewSettings() {
   applyFontScale($('#modalSettingFontScale').value);
 }
 
+function updateReportStat() {
+  const el = $('#reportStat');
+  if (!el) return;
+  const days = Number($('#reportRange')?.value ?? 180);
+  const cutoff = days > 0 ? Date.now() - days * 86400000 : null;
+  const matches = A.competitiveOnly(state.data.matches).filter((m) => {
+    if (cutoff === null) return true;
+    const t = Date.parse(m.startedAt);
+    return Number.isFinite(t) && t >= cutoff;
+  });
+  const label = days === 0 ? '全部时间' : `近 ${days} 天`;
+  el.textContent = `基于${label}的 ${matches.length} 场竞技对局`;
+}
+
 function renderDataPage() {
   const size = new Blob([JSON.stringify(state.data.matches)]).size;
   $('#dataStat').textContent = `${state.data.matches.length} 场对局 · ${(size / 1024).toFixed(1)} KB`;
+  // 报告只统计时间范围内的竞技对局，统计文案跟着报告模块自己的筛选走。
+  updateReportStat();
   const settings = state.data.settings || {};
   const compact = Boolean(settings.compactRows);
-  $('#settingCompact').checked = compact;
   $('#modalSettingCompact').checked = compact;
   $('#modalSettingMotion').checked = Boolean(settings.reduceMotion);
-  $('#settingRange').value = String(settings.defaultRange ?? 180);
   $('#modalSettingRange').value = String(settings.defaultRange ?? 180);
-  $('#settingSyncDays').value = String(settings.syncDays ?? 180);
   $('#modalSettingSyncDays').value = String(settings.syncDays ?? 180);
   $('#modalSettingSyncPages').value = String(settings.syncPages ?? 12);
   $('#modalSettingPageSize').value = String(settings.pageSize ?? 10);
   $('#modalSettingMode').value = settings.defaultMode || 'all';
   $('#modalSettingTheme').value = settings.theme || 'dark';
   const fontScale = FONT_SCALES.includes(settings.fontScale) ? settings.fontScale : 'normal';
-  $('#settingFontScale').value = fontScale;
   $('#modalSettingFontScale').value = fontScale;
   applyFontScale(fontScale);
   document.body.classList.toggle('compact', compact);
   document.body.classList.toggle('reduce-motion', Boolean(settings.reduceMotion));
+}
+
+// 「关于」页：版本号来自主进程 package.json，检查更新走 GitHub Releases。
+let aboutInfo = { version: '', releasesUrl: 'https://github.com/peapirka/VALOSCOPE/releases/latest' };
+let updateState = null;
+let updateProgressBound = false;
+
+async function loadAboutInfo() {
+  try {
+    if (api.getInfo) aboutInfo = await api.getInfo();
+  } catch { /* 主进程未就绪时保留默认仓库地址 */ }
+  const version = aboutInfo.version || '';
+  $('#aboutVersion').textContent = version ? `v${version}` : '版本未知';
+  $('#aboutCurrentVersion').textContent = version || '未知';
+  const versionEl = $('.version');
+  if (versionEl) versionEl.innerHTML = `v${version || '—'} <span>·</span> 非官方个人工具`;
+}
+
+function renderAbout() {
+  const result = $('#updateResult');
+  if (!result) return;
+  const downloadButton = $('#downloadUpdateButton');
+  if (downloadButton) downloadButton.disabled = false;
+  if (!updateState) {
+    result.textContent = '点击「检查更新」获取当前版本信息。';
+    result.className = 'update-result';
+    if (downloadButton) downloadButton.hidden = true;
+    return;
+  }
+  if (updateState.error) {
+    result.innerHTML = `检查失败：${esc(updateState.error)}。可前往 <a href="https://github.com/peapirka/VALOSCOPE/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a> 手动查看。`;
+    result.className = 'update-result warn';
+    if (downloadButton) { downloadButton.hidden = false; downloadButton.textContent = '前往 Releases'; }
+  } else if (updateState.hasUpdate) {
+    result.innerHTML = `发现新版本 <strong>v${esc(updateState.latest)}</strong>${updateState.publishedAt ? ` · ${esc(A.formatDate(updateState.publishedAt))}` : ''}。点「下载并安装」在软件内获取官方安装包，下载完成后会打开安装程序并退出本软件。`;
+    result.className = 'update-result has-update';
+    if (downloadButton) { downloadButton.hidden = false; downloadButton.textContent = '下载并安装'; }
+  } else if (updateState.latest && updateState.latest !== updateState.current) {
+    // 本地是未发布的构建版本（高于 GitHub 发布）时，不能谎称 GitHub 的旧版是「最新版」。
+    result.innerHTML = `当前安装版本 <strong>v${esc(updateState.current)}</strong> 高于 GitHub 发布版 <strong>v${esc(updateState.latest)}</strong>（本地构建领先发布）。可前往 Releases 查看已发布版本。`;
+    result.className = 'update-result ok';
+    if (downloadButton) { downloadButton.hidden = false; downloadButton.textContent = '前往 Releases'; }
+  } else {
+    result.innerHTML = `当前已是最新版本 <strong>v${esc(updateState.latest || updateState.current)}</strong>。`;
+    result.className = 'update-result ok';
+    if (downloadButton) downloadButton.hidden = true;
+  }
+}
+
+async function checkUpdate() {
+  const button = $('#checkUpdateButton');
+  const result = $('#updateResult');
+  if (!button || !result) return;
+  button.disabled = true;
+  button.textContent = '检查中…';
+  result.textContent = '正在连接 GitHub…';
+  result.className = 'update-result';
+  try {
+    updateState = await api.checkUpdate();
+  } catch (error) {
+    updateState = { error: error.message || '检查失败', hasUpdate: false, url: aboutInfo.releasesUrl };
+  }
+  button.disabled = false;
+  button.textContent = '检查更新';
+  renderAbout();
+}
+
+async function downloadUpdate() {
+  const button = $('#downloadUpdateButton');
+  const result = $('#updateResult');
+  if (!button || !result || !updateState?.downloadUrl) return;
+  if (!updateProgressBound && typeof api.onUpdateProgress === 'function') {
+    api.onUpdateProgress((progress) => {
+      const label = progress?.percent !== null && progress?.percent !== undefined
+        ? `${progress.percent}%`
+        : `${Math.round((Number(progress?.received) || 0) / 1024)} KB`;
+      if (button && !button.hidden) button.textContent = `下载中 ${label}`;
+      if (result) result.textContent = `正在下载官方安装包… ${label}`;
+    });
+    updateProgressBound = true;
+  }
+  button.disabled = true;
+  button.textContent = '准备下载…';
+  result.textContent = '正在连接 GitHub 下载安装包…';
+  result.className = 'update-result';
+  try {
+    const outcome = await api.downloadUpdate({
+      downloadUrl: updateState.downloadUrl,
+      downloadName: updateState.downloadName || '',
+    });
+    if (outcome?.simulated) {
+      result.textContent = '软件内更新入口已就绪（冒烟模式未真正下载）。';
+      button.textContent = '下载并安装';
+      button.disabled = false;
+      return;
+    }
+    result.textContent = '安装包已下载，正在打开安装程序，本软件即将退出…';
+    button.textContent = '正在安装…';
+  } catch (error) {
+    result.textContent = `下载失败：${error.message || error}。可前往 GitHub Releases 手动下载。`;
+    result.className = 'update-result warn';
+    button.textContent = '下载并安装';
+    button.disabled = false;
+  }
 }
 
 function switchPage(page) {
@@ -778,6 +1225,14 @@ function switchPage(page) {
   if (page === 'agents') renderAgents();
   if (page === 'career') renderCareer();
   if (page === 'data') renderDataPage();
+  if (page === 'about') renderAbout();
+  // 数据管理页、生涯档案页不需要顶部战绩筛选栏；其余页面按是否有数据决定显隐。
+  // 生涯页的赛幕筛选已移进「全赛幕生涯」卡片，顶部筛选栏整条隐藏。
+  // 生涯页已有专属的「同步全赛幕与对局」按钮，隐藏顶栏重复的「同步战绩」。
+  const topSync = $('#syncButton');
+  if (topSync) topSync.hidden = page === 'career';
+  const bar = $('#filterBar');
+  if (bar) bar.hidden = page === 'data' || page === 'career' || page === 'about' || !state.data.matches.length;
   $('.main').scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -792,7 +1247,9 @@ function openModal(id) {
       fontScale: FONT_SCALES.includes(settings.fontScale) ? settings.fontScale : 'normal',
     };
   }
-  requestAnimationFrame(() => modal.classList.add('open'));
+  // 强制一次重排后再加 .open，避免后台窗口的 rAF 被节流导致弹窗无入场动画。
+  void modal.offsetWidth;
+  modal.classList.add('open');
 }
 
 function closeModal(id) {
@@ -815,161 +1272,188 @@ function closeModal(id) {
   }
 }
 
-function updateProviderUi() {
-  const provider = state.loginProvider;
-  const label = provider === 'qq' ? 'QQ' : '微信';
-  $$('.login-provider').forEach((button) => {
-    const active = button.dataset.provider === provider;
+// ---- WeGame 全赛幕授权与同步（唯一登录方式）----
+let wegameProvider = 'wechat';
+let wegameQrGeneration = 0;
+
+function setWegameProvider(provider) {
+  const next = provider === 'qq' ? 'qq' : 'wechat';
+  // 重复点击同一个 tab 不应重启二维码，否则会把正在扫的会话取消掉。
+  if (next === wegameProvider && !$('#wegameLoginModal').hidden) return;
+  wegameProvider = next;
+  const name = wegameProvider === 'qq' ? 'QQ' : '微信';
+  $$('[data-wegame-provider]').forEach((button) => {
+    const active = button.dataset.wegameProvider === wegameProvider;
     button.classList.toggle('active', active);
     button.setAttribute('aria-selected', String(active));
   });
-  $('#loginSubtitle').textContent = `使用${label}扫描二维码，在手机上确认授权。`;
-  $('#scanStepLabel').textContent = `${label}扫码`;
+  const iconName = wegameProvider === 'qq' ? 'qq' : 'wechat';
+  $('#wegameQrPlaceholder').innerHTML = `${icon(iconName)}<span>正在获取${name}二维码…</span>`;
+  $('#wegameLoginSubtitle').textContent = `已选${name}扫码，在手机上确认 WeGame 网页登录。`;
+  if (!$('#wegameLoginModal').hidden) startWegameQr();
 }
 
-function openLogin() {
-  $('#loginWarning').hidden = true;
-  $('#qrExpired').hidden = true;
-  $('#qrImage').hidden = true;
-  $('#qrPlaceholder').hidden = false;
-  $('#qrPlaceholder').innerHTML = `${icon(state.loginProvider)}<span>正在获取二维码…</span>`;
-  $('#qrStatus').innerHTML = '<span class="spinner"></span><span>正在连接掌上无畏契约</span>';
-  updateProviderUi();
-  setSteps(1);
-  openModal('loginModal');
-  startQr();
+function openWegameLogin() {
+  // 弹窗已打开时不要再起一路扫码，避免两路会话互相 abort。
+  if (!$('#wegameLoginModal').hidden) return;
+  const expired = Boolean(state.data.wegameCredential?.expired);
+  $('#wegameLoginTitle').textContent = expired ? '重新授权 WeGame' : '扫码连接 WeGame';
+  $('#wegameLoginWarning').hidden = true;
+  $('#wegameQrImage').hidden = true;
+  $('#wegameQrPlaceholder').hidden = false;
+  const iconName = wegameProvider === 'qq' ? 'qq' : 'wechat';
+  $('#wegameQrPlaceholder').innerHTML = `${icon(iconName)}<span>正在获取二维码…</span>`;
+  $('#wegameQrStatus').innerHTML = '<span class="spinner"></span><span>正在连接 WeGame</span>';
+  openModal('wegameLoginModal');
+  startWegameQr();
 }
 
-async function switchLoginProvider(provider) {
-  if (!['wechat', 'qq'].includes(provider) || provider === state.loginProvider) return;
-  state.loginProvider = provider;
-  state.qrGeneration += 1;
-  state.qrBusy = false;
-  updateProviderUi();
-  try { await api.cancelQr(); } catch {}
-  $('#loginWarning').hidden = true;
-  $('#qrImage').hidden = true;
-  $('#qrExpired').hidden = true;
-  $('#qrPlaceholder').hidden = false;
-  $('#qrPlaceholder').innerHTML = `${icon(provider)}<span>正在获取二维码…</span>`;
-  $('#qrStatus').innerHTML = '<span class="spinner"></span><span>正在连接掌上无畏契约</span>';
-  setSteps(1);
-  await startQr();
-}
-
-async function startQr() {
-  const generation = ++state.qrGeneration;
-  const provider = state.loginProvider;
-  state.qrBusy = true;
-  $('#refreshQrButton').disabled = true;
+async function startWegameQr() {
+  const generation = ++wegameQrGeneration;
+  const connectBtn = $('#wegameConnectBtn');
+  connectBtn.disabled = true;
+  // 切换 provider 时中止上一次轮询；旧会话的回调一律忽略，不能覆盖新二维码。
+  try { await api.wegameCancelQr(); } catch {}
+  if (generation !== wegameQrGeneration) return;
   try {
-    const result = await api.startQr(provider);
-    if (generation !== state.qrGeneration) return;
-    if (result?.credential?.linked) {
-      state.data = await api.getState();
-      closeModal('loginModal');
-      await syncData();
+    const stateResult = await api.wegameStartQr({ provider: wegameProvider });
+    if (generation !== wegameQrGeneration || stateResult?.cancelled) return;
+    if (stateResult?.wegameCredential?.linked) {
+      setState(stateResult);
+      $('#wegameLoginTitle').textContent = '扫码连接 WeGame';
+      closeModal('wegameLoginModal');
+      toast('WeGame 已连接，正在同步全赛幕…');
+      await syncWegameCareer();
     }
   } catch (error) {
-    if (generation !== state.qrGeneration) return;
-    $('#qrPlaceholder').innerHTML = `${icon('alert')}<span>二维码获取失败</span>`;
-    $('#qrStatus').innerHTML = `<span style="color:#ff7a86">${esc(error.message || '请稍后重试')}</span>`;
-    $('#qrExpired').hidden = false;
-    $('#loginWarning').textContent = error.message || '连接失败，请稍后重试。';
-    $('#loginWarning').hidden = false;
+    if (generation !== wegameQrGeneration) return;
+    $('#wegameQrPlaceholder').innerHTML = `${icon('alert')}<span>二维码获取失败</span>`;
+    $('#wegameQrStatus').innerHTML = `<span style="color:#ff7a86">${esc(error.message || '请稍后重试')}</span>`;
+    $('#wegameLoginWarning').textContent = error.message || '连接失败，请稍后重试。';
+    $('#wegameLoginWarning').hidden = false;
   } finally {
-    if (generation === state.qrGeneration) {
-      state.qrBusy = false;
-      $('#refreshQrButton').disabled = false;
-    }
+    if (generation === wegameQrGeneration) connectBtn.disabled = false;
   }
 }
 
-function setSteps(step) {
-  $('#stepScan').classList.toggle('active', step >= 1);
-  $('#stepConfirm').classList.toggle('active', step >= 2);
-  $('#stepSync').classList.toggle('active', step >= 3);
+async function cancelWegameQr() {
+  wegameQrGeneration += 1;
+  try { await api.wegameCancelQr(); } catch {}
+  closeModal('wegameLoginModal');
 }
 
-async function cancelQr() {
-  state.qrGeneration += 1;
-  state.qrBusy = false;
-  $('#refreshQrButton').disabled = false;
-  try { await api.cancelQr(); } catch {}
-  closeModal('loginModal');
+// 数据管理页的 WeGame 卡片：它和生涯页是两套 DOM，必须各自维护状态。
+// 之前这张卡片的按钮永远写死「扫码连接 WeGame」，过期后用户根本看不出该点哪里。
+function renderDataWegameCard(errorMessage = '') {
+  const connect = $('#dataWegameConnect');
+  if (!connect) return;
+  const sync = $('#dataWegameSync');
+  const disconnect = $('#dataWegameDisconnect');
+  const status = $('#dataWegameStatus');
+  const linked = Boolean(state.data.wegameCredential?.linked);
+  const expired = Boolean(state.data.wegameCredential?.expired);
+  connect.textContent = linked ? '重新扫码授权' : '扫码连接 WeGame';
+  if (sync) sync.hidden = !linked;
+  if (disconnect) disconnect.hidden = !linked;
+  if (status) {
+    const text = errorMessage
+      ? `${errorMessage} · 点「重新扫码授权」恢复同步，已存战绩不会丢失。`
+      : !linked ? '尚未连接 WeGame。'
+        : expired ? '票据已过期，点「重新扫码授权」覆盖旧票据即可，已同步数据保留。'
+          : '已连接 · 票据有效，也可随时重新扫码换号。';
+    status.textContent = text;
+    status.classList.toggle('warn', Boolean(errorMessage) || (linked && expired));
+  }
+}
+
+// 服务端判票据失效时，把本地状态也切成过期。
+// 只靠主进程推送不够：用户点的可能就是这次同步，本地必须先自洽地露出入口。
+function markWegameExpiredLocally(errorMessage) {
+  const current = state.data.wegameCredential || {};
+  state.data = {
+    ...state.data,
+    wegameCredential: { ...current, linked: true, expired: true },
+  };
+  renderWegameSection();
+  renderDataWegameCard(errorMessage);
+}
+
+async function syncWegameCareer() {
+  if (state.wegameSyncing) return;
+  if (!state.data.wegameCredential?.linked) {
+    openWegameLogin();
+    return;
+  }
+  if (state.data.wegameCredential.expired) {
+    notifyWegameExpired();
+    return;
+  }
+  state.wegameSyncing = true;
+  const progress = $('#wegameProgress');
+  progress.hidden = false;
+  progress.textContent = '正在读取赛幕列表…';
+  $('#wegameSyncBtn').disabled = true;
+  try {
+    const next = await api.wegameSyncCareer();
+    if (next) setState(next);
+    // WeGame 一个码同时拉对局明细：竞技列表 + 逐回合攻守 + 十人记分板。
+    // 单场 KAST / 每武器爆头率 WeGame 不给真值，界面显示「—」，不估算。
+    progress.textContent = '正在读取竞技对局与逐回合明细…';
+    const battles = await api.wegameSyncBattles();
+    if (battles) setState(battles);
+    toast(`全赛幕生涯已同步 · 本次 ${battles?.synced ?? 0} 场，本地累计 ${battles?.matches?.length ?? 0} 场`);
+  } catch (error) {
+    const message = error.message || '同步失败';
+    if (isWegameReloginMessage(message)) {
+      markWegameExpiredLocally(message);
+      // 生涯页的进度条就在同步按钮下方；数据页则由卡片状态行 + 按钮承担入口。
+      // 右下角 toast 再给一次，用户在任意页面点同步都能立刻恢复。
+      progress.hidden = false;
+      progress.innerHTML = `<span class="sync-error">${esc(message)}</span><button class="button primary small" type="button" data-progress-relogin>重新扫码</button>`;
+      progress.querySelector('[data-progress-relogin]')
+        ?.addEventListener('click', () => openWegameLogin());
+      notifyWegameExpired();
+    } else {
+      progress.innerHTML = `<span class="sync-error">${esc(message)}</span>`;
+      toast(message, 'warning');
+    }
+  } finally {
+    state.wegameSyncing = false;
+    $('#wegameSyncBtn').disabled = false;
+    // 带重新扫码按钮的错误要留住，直到用户处理，不能 3.5 秒后自行消失。
+    setTimeout(() => {
+      if (!progress.querySelector('[data-progress-relogin]')) progress.hidden = true;
+    }, 3500);
+  }
+}
+
+function disconnectWegame() {
+  confirmAction({
+    title: '断开 WeGame 授权',
+    text: '只清除本机的 WeGame 登录票据，已同步的全赛幕数据会保留。',
+    okText: '断开',
+    onOk: async () => {
+      try {
+        setState(await api.wegameLogout());
+        toast('WeGame 已断开');
+      } catch (error) {
+        toast(error.message || '断开失败', 'warning');
+      }
+    },
+  });
 }
 
 async function syncData() {
-  if (state.syncing) return;
-  if (!state.data.credential?.linked) {
-    openLogin();
+  if (state.wegameSyncing) return;
+  if (!state.data.wegameCredential?.linked) {
+    openWegameLogin();
     return;
   }
-  if (state.data.credential.expired) {
-    toast('登录态已过期，请重新扫码连接。', 'warning');
-    openLogin();
+  if (state.data.wegameCredential.expired) {
+    notifyWegameExpired();
     return;
   }
-  state.syncing = true;
-  $('#syncButton').disabled = true;
-  $('#syncButtonText').textContent = '同步中…';
-  $('#syncButton [data-icon]')?.classList.add('spin');
-  try {
-    const result = await api.sync({
-      days: Number(state.data.settings?.syncDays) || 180,
-      pages: Number(state.data.settings?.syncPages) || 12,
-    });
-    setState(result);
-    const windowText = state.data.syncWindowDays ? ` · 回溯最近 ${state.data.syncWindowDays} 天` : '';
-    toast(`同步完成，新增或更新 ${result.fetched || 0} 场战绩${windowText}，补全 ${result.enriched || 0} 场真实详情。`);
-  } catch (error) {
-    toast(error.message || '同步失败，请稍后重试。', 'error');
-    if (/登录态|扫码/.test(error.message || '')) openLogin();
-  } finally {
-    state.syncing = false;
-    $('#syncButton').disabled = false;
-    $('#syncButtonText').textContent = '同步战绩';
-    $('#syncButton [data-icon]')?.classList.remove('spin');
-  }
-}
-
-async function enrichData() {
-  if (state.syncing) return;
-  if (!state.data.credential?.linked) { openLogin(); return; }
-  if (state.data.credential.expired) { toast('登录态已过期，请重新扫码连接。', 'warning'); openLogin(); return; }
-  state.syncing = true;
-  const button = $('#enrichButton');
-  const original = button?.innerHTML;
-  if (button) { button.disabled = true; button.textContent = '补全中…'; }
-  try {
-    const result = await api.enrichDetails({ limit: 60 });
-    setState(result.state || result);
-    toast(`已补全 ${result.enriched || 0} 场真实爆头率 / ADR / 表现评分。`);
-  } catch (error) {
-    toast(error.message || '补全失败，请稍后重试。', 'error');
-    if (/登录态|扫码/.test(error.message || '')) openLogin();
-  } finally {
-    state.syncing = false;
-    if (button && original !== undefined) { button.disabled = false; button.innerHTML = original; }
-  }
-}
-
-async function enrichRounds() {
-  if (!state.data.credential?.linked) { toast('请先扫码连接掌上无畏契约账号。', 'warning'); openLogin(); return; }
-  if (state.data.credential.expired) { toast('登录态已过期，请重新扫码连接。', 'warning'); openLogin(); return; }
-  const button = $('#enrichRoundsButton');
-  const original = button?.innerHTML;
-  if (button) { button.disabled = true; button.textContent = '补全中…'; }
-  try {
-    const result = await api.enrichRounds({ limit: 40 });
-    setState(result.state || result);
-    toast(`已补全 ${result.enriched || 0} 场竞技的攻守回合 / KAST / 武器真值。`);
-  } catch (error) {
-    toast(error.message || '补全失败，请稍后重试。', 'error');
-    if (/登录态|扫码/.test(error.message || '')) openLogin();
-  } finally {
-    if (button && original !== undefined) { button.disabled = false; button.innerHTML = original; }
-  }
+  await syncWegameCareer();
 }
 
 async function loadDemo() {
@@ -1002,7 +1486,8 @@ async function exportReport(format) {
   if (button) { button.disabled = true; button.textContent = '正在生成报告…'; }
   try {
     if (!window.ValoReport) throw new Error('报告模块未加载，请重启应用。');
-    const html = window.ValoReport.buildReport(state.data, state.assets);
+    const days = Number($('#reportRange')?.value ?? 180);
+    const html = window.ValoReport.buildReport(state.data, state.assets, { days });
     const result = await api.exportReport({ html, format, defaultName: `VALOSCOPE-分析报告-${new Date().toISOString().slice(0, 10)}` });
     if (!result.canceled) toast(`${format === 'pdf' ? 'PDF' : '图片'}报告已导出。`);
   } catch (error) {
@@ -1041,28 +1526,63 @@ function confirmDeleteAccount(id, label) {
 }
 
 function openMapDetail(name) {
-  const rows = A.mapAgentBreakdown(filteredMatches()).filter((row) => row.name === name);
+  const rows = A.mapAgentBreakdown(filteredMatches({ analysis: true })).filter((row) => row.name === name);
   const detail = rows[0];
   if (!detail) return;
   const src = mapAsset(detail.name, detail.latest?.mapId);
   const agents = detail.children || [];
-  $('#mapDetailContent').innerHTML = `
-    <div class="map-detail-cover">${src ? `<img src="${src}" alt="${esc(detail.name)}"/>` : ''}<h2 id="mapDetailTitle">${esc(detail.name)}</h2><span>${detail.count} 场 · ${detail.wins} 胜 ${detail.losses} 负 · 当前筛选范围</span></div>
-    <div class="map-detail-grid">
-      <div><span>胜率</span><strong>${detail.winRate.toFixed(1)}%</strong></div>
-      <div><span>KD</span><strong>${detail.kd.toFixed(2)}</strong></div>
-      <div><span>KDA</span><strong>${detail.kda.toFixed(2)}</strong></div>
-      <div><span>ACS</span><strong>${fmt(detail.acs, 0)}</strong></div>
-      <div><span>爆头率</span><strong>${fmt(detail.hs, 1)}${detail.hs === null ? '' : '%'}</strong></div>
-    </div>
-    ${detail.sides?.samples ? `<div class="map-side-detail"><div class="msd-item atk"><span>进攻方胜率</span><strong>${detail.sides.attackWinRate === null ? '—' : detail.sides.attackWinRate.toFixed(0) + '%'}</strong><small>${detail.sides.attackWins} / ${detail.sides.attackRounds} 回合</small></div><div class="msd-item def"><span>防守方胜率</span><strong>${detail.sides.defenseWinRate === null ? '—' : detail.sides.defenseWinRate.toFixed(0) + '%'}</strong><small>${detail.sides.defenseWins} / ${detail.sides.defenseRounds} 回合</small></div></div>` : '<div class="scoreboard-note">攻守胜率：补全「选手」回合数据后显示。</div>'}
-    <div class="section-heading"><div><span class="section-kicker">AGENT BREAKDOWN</span><h2>这张图上的英雄表现</h2></div></div>
-    ${agents.length ? `<div class="table-wrap"><table class="map-agent-table"><thead><tr><th>英雄</th><th>场次</th><th>胜率</th><th>KD</th><th>KDA</th><th>ACS</th></tr></thead><tbody>${agents.map((agent) => {
-      const agentSrc = agentAsset(agent.name, agent.latest?.agentId);
-      return `<tr><td><div class="agent-cell">${agentSrc ? `<img src="${agentSrc}" alt=""/>` : ''}<span>${esc(agent.name)}</span></div></td><td>${agent.count}</td><td><strong>${agent.winRate.toFixed(1)}%</strong></td><td>${agent.kd.toFixed(2)}</td><td>${agent.kda.toFixed(2)}</td><td>${fmt(agent.acs, 0)}</td></tr>`;
-    }).join('')}</tbody></table></div>` : '<div class="scoreboard-note">当前筛选范围内，这张地图还没有英雄明细。</div>'}
-    <button class="button ghost full-width" data-close="mapDetailModal" style="margin-top:18px">返回地图分析</button>`;
-  openModal('mapDetailModal');
+  const sides = detail.sides || {};
+  const view = $('#mapDetailView');
+  view.innerHTML = `
+    <div class="map-detail-page">
+      <div class="map-detail-bar"><button class="button ghost small" data-map-back>← 返回地图分析</button><span class="map-detail-crumb">地图分析 / ${esc(detail.name)}</span></div>
+      <div class="map-detail-hero">${src ? `<img src="${src}" alt="${esc(detail.name)}"/>` : ''}<div class="map-detail-hero-copy"><span class="section-kicker">MAP DETAIL</span><h2 id="mapDetailTitle">${esc(detail.name)}</h2><span>${detail.count} 场 · ${detail.wins} 胜 ${detail.losses} 负 · 当前筛选范围</span></div></div>
+      <div class="map-detail-kpis">
+        <div class="map-kpi main"><span>胜率</span><strong>${detail.winRate.toFixed(0)}%</strong></div>
+        <div class="map-kpi"><span>ACS</span><strong>${fmt(detail.acs, 0)}</strong></div>
+        <div class="map-kpi"><span>ADR</span><strong>${fmt(detail.adr, 0)}</strong></div>
+        <div class="map-kpi"><span>KD</span><strong>${detail.kd.toFixed(2)}</strong></div>
+        <div class="map-kpi"><span>KDA</span><strong>${detail.kda.toFixed(2)}</strong></div>
+        <div class="map-kpi"><span>爆头率</span><strong>${fmt(detail.hs, 1)}${detail.hs === null ? '' : '%'}</strong></div>
+        <div class="map-kpi"><span>首杀/场</span><strong>${detail.avgFirstKills === null ? '—' : detail.avgFirstKills.toFixed(1)}</strong></div>
+        <div class="map-kpi"><span>下包 / 拆包</span><strong>${detail.avgPlants === null ? '—' : detail.avgPlants.toFixed(1)} / ${detail.avgDefuses === null ? '—' : detail.avgDefuses.toFixed(1)}</strong></div>
+      </div>
+      <div class="map-detail-columns">
+        <div class="map-detail-main">${heatmapBlockHtml(detail.name, detail.latest?.mapId, true)}</div>
+        <div class="map-detail-aside">
+          ${sides.samples ? `<div class="map-side-detail"><div class="msd-item atk"><span>进攻方胜率</span><strong>${sides.attackWinRate === null ? '—' : sides.attackWinRate.toFixed(0) + '%'}</strong><small>${sides.attackWins} / ${sides.attackRounds} 回合</small></div><div class="msd-item def"><span>防守方胜率</span><strong>${sides.defenseWinRate === null ? '—' : sides.defenseWinRate.toFixed(0) + '%'}</strong><small>${sides.defenseWins} / ${sides.defenseRounds} 回合</small></div></div>` : '<div class="scoreboard-note">攻守胜率：同步 WeGame 逐回合数据后显示。</div>'}
+          <div class="map-detail-note">热力图来自 WeGame 逐回合击杀坐标；地图按战术板习惯旋转为「包点横向、守方在下、攻方在上」，热力点随底图同步旋转。</div>
+        </div>
+      </div>
+      <div class="section-heading"><div><span class="section-kicker">AGENT BREAKDOWN</span><h2>这张图上的英雄表现</h2></div></div>
+      ${agents.length ? `<div class="table-wrap"><table class="map-agent-table"><thead><tr><th>英雄</th><th>场次</th><th>胜率</th><th>KD</th><th>KDA</th><th>ACS</th></tr></thead><tbody>${agents.map((agent) => {
+        const agentSrc = agentAsset(agent.name, agent.latest?.agentId);
+        return `<tr><td><div class="agent-cell">${agentSrc ? `<img src="${agentSrc}" alt=""/>` : ''}<span>${esc(agent.name)}</span></div></td><td>${agent.count}</td><td><strong>${agent.winRate.toFixed(1)}%</strong></td><td>${agent.kd.toFixed(2)}</td><td>${agent.kda.toFixed(2)}</td><td>${fmt(agent.acs, 0)}</td></tr>`;
+      }).join('')}</tbody></table></div>` : '<div class="scoreboard-note">当前筛选范围内，这张地图还没有英雄明细。</div>'}
+      <button class="button ghost full-width" data-map-back style="margin-top:18px">返回地图分析</button>
+    </div>`;
+  $('#mapAnalysis').hidden = true;
+  $('#mapIntro').hidden = true;
+  view.hidden = false;
+  view.classList.remove('leave');
+  void view.offsetWidth;
+  view.classList.add('enter');
+  paintHeatmaps(view);
+  view.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
+function closeMapDetail() {
+  const view = $('#mapDetailView');
+  if (!view || view.hidden) return;
+  view.classList.remove('enter');
+  view.classList.add('leave');
+  setTimeout(() => {
+    view.hidden = true;
+    view.innerHTML = '';
+    view.classList.remove('leave');
+    $('#mapAnalysis').hidden = false;
+    $('#mapIntro').hidden = false;
+  }, 220);
 }
 
 function weaponsHtml(weapons, rounds = 0) {
@@ -1078,17 +1598,20 @@ function weaponsHtml(weapons, rounds = 0) {
 
 function scoreboardHtml(result, match) {
   if (!result?.players?.length) {
-    return `<div class="scoreboard-note">${esc(result?.message || '当前账号或这条记录没有返回完整记分板。掌上无畏契约可能对部分模式或较旧对局只保留个人数据。')}</div>`;
+    return `<div class="scoreboard-note">${esc(result?.message || '当前记录没有完整记分板。重新同步 WeGame 竞技对局后再试。')}</div>`;
   }
   const players = result.players;
   const self = players.find((p) => p.isSelf);
   const weapons = result.weapons || self?.weapons || match?.weapons || [];
+  const isWegame = match?.source === 'WeGame' || result?.local === true;
   return `<div class="table-wrap"><table class="scoreboard-table"><thead><tr><th>玩家</th><th>英雄</th><th>队伍</th><th>K / D / A</th><th>KD</th><th>ACS</th><th>ADR</th><th>KAST</th><th>爆头率</th><th>表现评分</th></tr></thead><tbody>${players.map((p) => {
     const agentSrc = agentAsset(p.agent, p.agentId) || p.avatar;
     const agentName = p.agent === '未知英雄' && p.isSelf && match.agent ? match.agent : p.agent;
     const kd = p.deaths > 0 ? (p.kills / p.deaths).toFixed(2) : fmt(p.kills, 2);
     return `<tr class="${p.isSelf ? 'is-self' : ''}"><td><strong>${esc(p.name)}</strong>${p.isSelf ? ' · 你' : ''}</td><td><div class="agent-cell">${agentSrc ? `<img src="${esc(agentSrc)}" alt=""/>` : ''}<span>${esc(agentName)}</span></div></td><td>${esc(p.team || '—')}</td><td>${p.kills} / ${p.deaths} / ${p.assists}</td><td>${kd}</td><td>${fmt(p.acs, 0)}</td><td>${fmt(p.adr, 0)}</td><td>${fmt(p.kast, 1)}${p.kast === null ? '' : '%'}</td><td>${fmt(p.hs, 1)}${p.hs === null ? '' : '%'}</td><td>${fmt(p.rating, 0)}${p.grade ? `<small> ${esc(p.grade)}</small>` : ''}</td></tr>`;
-  }).join('')}</tbody></table></div>${weaponsHtml(weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}<div class="scoreboard-note" style="margin-top:12px">记分板来自掌瓦接口，${esc(match.source || '战绩数据')}。爆头率、ADR 与表现评分为接口真值；掌瓦当前未在该接口返回 KAST，缺失项显示「—」。</div>`;
+  }).join('')}</tbody></table></div>${weaponsHtml(weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}<div class="scoreboard-note" style="margin-top:12px">${isWegame
+    ? '记分板来自 WeGame 逐回合数据：击杀 / 死亡 / 助攻 / 队伍 / 英雄为真值；单场 KAST、每武器爆头率与单场 ADR WeGame 不提供，显示「—」不估算。'
+    : `记分板来自 ${esc(match.source || '战绩数据')}。缺失项显示「—」，不估算。`}</div>`;
 }
 
 function roundTimelineHtml(match) {
@@ -1104,9 +1627,10 @@ function roundTimelineHtml(match) {
     const damage = clean(r.damage);
     const statParts = [`K ${kills ?? '—'}`, `D ${deaths ?? '—'}`];
     if (assists !== null) statParts.push(`A ${assists}`);
-    return `<div class="round-cell ${win ? 'win' : 'loss'}"><span>R${Number(r.round_num) + 1} · ${side} · ${win ? '胜' : '负'}</span><strong>${statParts.join(' / ')}</strong><small>${damage === null ? '伤害 —' : `${damage} 伤害`}</small></div>`;
+    const firstKill = Number(r.firstKill) === 1 ? '<em class="fk-badge">首杀</em>' : '';
+    return `<div class="round-cell ${win ? 'win' : 'loss'}"><span>R${Number(r.round_num) + 1} · ${side} · ${win ? '胜' : '负'}${firstKill}</span><strong>${statParts.join(' / ')}</strong><small>${damage === null ? '伤害 —' : `${damage} 伤害`}</small></div>`;
   }).join('');
-  return `<div class="drawer-section-title">ROUND TIMELINE · 逐回合复盘</div><div class="round-timeline">${rows}</div><div class="scoreboard-note" style="margin-top:10px">逐回合数据来自掌瓦「选手」接口；首杀/首死没有逐回合字段，不做标注。</div>`;
+  return `<div class="drawer-section-title">ROUND TIMELINE · 逐回合复盘</div><div class="round-timeline">${rows}</div><div class="scoreboard-note" style="margin-top:10px">${match?.source === 'WeGame' ? '逐回合数据来自 WeGame 逐回合接口，覆盖整场每一回合。' : '逐回合数据来自本机已保存的战绩记录。'}首杀标记来自逐回合击杀事件；伤害为该回合对敌方造成的伤害真值。</div>`;
 }
 
 async function openMatch(id) {
@@ -1125,10 +1649,10 @@ async function openMatch(id) {
     ['表现评分', fmt(match.rating, 0)],
     ['首杀', match.firstKills], ['下包', match.plants], ['拆包', match.defuses], ['回合差', `${match.roundsWon} : ${match.roundsLost}`],
   ];
-  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">COMBAT BREAKDOWN</div><div class="drawer-grid">${stats.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>${roundTimelineHtml(match)}<div id="weaponBody">${weaponsHtml(match.weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}</div><div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${state.data.credential?.linked ? '正在读取本局完整记分板…' : '连接账号后可读取本局其他玩家战绩。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
+  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">COMBAT BREAKDOWN</div><div class="drawer-grid">${stats.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>${roundTimelineHtml(match)}<div id="weaponBody">${weaponsHtml(match.weapons, (match.roundsWon || 0) + (match.roundsLost || 0))}</div><div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${match.source === 'WeGame' ? '正在读取本机保存的十人记分板…' : '同步 WeGame 竞技对局后可读取十人记分板。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
   openModal('matchDrawer');
   hydrateIcons($('#drawerContent'));
-  if (!state.data.credential?.linked) return;
+  // WeGame 单码的记分板已随同步存到本地，不需要任何第二个登录态。
   try {
     let result = state.scoreboards.get(match.id);
     if (!result) {
@@ -1169,11 +1693,30 @@ function bindEvents() {
   document.addEventListener('error', (event) => {
     if (event.target instanceof HTMLImageElement) event.target.style.display = 'none';
   }, true);
-  $$('.nav-item[data-page]').forEach((button) => button.addEventListener('click', () => switchPage(button.dataset.page)));
+  $$('.nav-item[data-page]').forEach((button) => button.addEventListener('click', () => {
+    // 点左侧「英雄分析」= 回到完整英雄榜，不能把顶部搜索里的单个英雄筛选一直带着。
+    if (button.dataset.page === 'agents' && state.filters.agent !== 'all') {
+      state.filters.agent = 'all';
+      $('#agentFilter').value = 'all';
+    }
+    switchPage(button.dataset.page);
+  }));
   document.addEventListener('click', (event) => {
+    const back = event.target.closest('[data-map-back]');
+    if (back) { closeMapDetail(); return; }
+    const heat = event.target.closest('[data-heat]');
+    if (heat) {
+      event.stopPropagation();
+      state.heatmapMode = heat.dataset.heat === 'death' ? 'death' : 'kill';
+      if (!$('#mapDetailView').hidden && $('#mapDetailView .heatmap-block')) {
+        $$('#mapDetailView .heatmap-switch button').forEach((button) => button.classList.toggle('active', button.dataset.heat === state.heatmapMode));
+        paintHeatmaps($('#mapDetailView'));
+      } else if (state.page === 'maps') renderMaps();
+      return;
+    }
     const go = event.target.closest('[data-go]');
     if (go) switchPage(go.dataset.go);
-    const map = event.target.closest('[data-map]');
+    const map = event.target.closest('.map-analysis-card[data-map],.map-preview[data-map]');
     if (map) {
       if (state.page === 'maps') {
         openMapDetail(map.dataset.map);
@@ -1215,6 +1758,13 @@ function bindEvents() {
   $('#rangeFilter').addEventListener('change', (e) => { state.filters.days = Number(e.target.value); state.matchPage = 1; renderAll(); });
   $('#modeFilter').addEventListener('change', (e) => { state.filters.mode = e.target.value; state.matchPage = 1; renderAll(); });
   $('#seasonFilter').addEventListener('change', (e) => { state.filters.season = e.target.value; state.matchPage = 1; renderAll(); });
+  // 生涯页内的赛幕筛选：与顶部筛选栏是同一个 state，改任意一处都同步另一处。
+  $('#careerSeasonSelect')?.addEventListener('change', (e) => {
+    state.filters.season = e.target.value;
+    state.matchPage = 1;
+    if ($('#seasonFilter')) $('#seasonFilter').value = e.target.value;
+    renderAll();
+  });
   $('#mapFilter').addEventListener('change', (e) => { state.filters.map = e.target.value; state.matchPage = 1; renderAll(); });
   $('#agentFilter').addEventListener('change', (e) => { state.filters.agent = e.target.value; state.matchPage = 1; renderAll(); });
   let searchTimer;
@@ -1226,29 +1776,28 @@ function bindEvents() {
   $('#agentSort').addEventListener('change', renderAgents);
   $$('.chart-panel .chart-switch button, .chart-switch:not(#careerTrendSwitch) button').forEach((button) => button.addEventListener('click', () => {
     state.chartMetric = button.dataset.metric;
-    renderTrendChart(filteredMatches(), currentSummary());
+    renderTrendChart(filteredMatches({ analysis: true }), currentSummary());
   }));
   $$('#careerTrendSwitch button').forEach((button) => button.addEventListener('click', () => {
     state.careerTrendMetric = button.dataset.metric;
     renderCareer();
   }));
   $('#syncButton').addEventListener('click', syncData);
-  $('#dataSyncButton').addEventListener('click', syncData);
-  $('#enrichButton')?.addEventListener('click', enrichData);
-  $('#enrichRoundsButton')?.addEventListener('click', enrichRounds);
-  api.onEnrichProgress?.((progress) => {
-    const button = $('#enrichButton');
-    if (button && progress?.total) button.textContent = `补全中 ${progress.done}/${progress.total}`;
-  });
-  $('#logoutButton').addEventListener('click', () => confirmAction({
-    title: '解除账号绑定？', text: '这会删除本机加密保存的掌上无畏契约登录态。已经同步的战绩仍会保留。', okText: '解除绑定',
-    onOk: async () => { state.data = await api.logout(); renderAccount(); renderDataPage(); toast('账号绑定已解除，本机战绩仍保留。'); },
-  }));
   $('#importButton').addEventListener('click', importData);
   $('#dataImportButton').addEventListener('click', importData);
   $('#exportButton').addEventListener('click', exportData);
   $('#reportPdfButton')?.addEventListener('click', () => exportReport('pdf'));
   $('#reportImageButton')?.addEventListener('click', () => exportReport('image'));
+  $('#reportRange')?.addEventListener('change', updateReportStat);
+  $('#checkUpdateButton')?.addEventListener('click', checkUpdate);
+  $('#downloadUpdateButton')?.addEventListener('click', () => {
+    if (updateState?.hasUpdate && typeof api.downloadUpdate === 'function') {
+      downloadUpdate().catch((error) => toast(`下载失败：${error.message}`, 'error'));
+      return;
+    }
+    const url = updateState?.downloadUrl || aboutInfo.releasesUrl;
+    api.openExternal(url).catch((error) => toast(`打开下载页失败：${error.message}`, 'error'));
+  });
   $('#accountCard').addEventListener('click', openAccountModal);
   $('#accountList').addEventListener('click', async (event) => {
     const del = event.target.closest('[data-delete-account]');
@@ -1264,21 +1813,19 @@ function bindEvents() {
       toast('已切换账号，数据已隔离加载。');
     } catch (error) { toast(error.message, 'error'); }
   });
-  $('#accountAddButton').addEventListener('click', () => { closeModal('accountModal'); openLogin(); });
-  $('#accountLogoutButton').addEventListener('click', async () => {
-    try {
-      setState(await api.logout());
-      await renderAccountList();
-      toast('已退出当前账号，本机战绩仍完整保留。');
-    } catch (error) { toast(error.message, 'error'); }
-  });
-  $('#emptyConnectButton').addEventListener('click', openLogin);
-  $('#demoConnectButton').addEventListener('click', openLogin);
-  $('#dataConnectButton').addEventListener('click', openLogin);
+  $('#accountAddButton').addEventListener('click', () => { closeModal('accountModal'); openWegameLogin(); });
+  $('#accountLogoutButton').addEventListener('click', () => { closeModal('accountModal'); disconnectWegame(); });
+  $('#emptyConnectButton').addEventListener('click', openWegameLogin);
+  $('#demoConnectButton').addEventListener('click', openWegameLogin);
+  $('#dataWegameConnect')?.addEventListener('click', openWegameLogin);
+  $('#dataWegameSync')?.addEventListener('click', syncWegameCareer);
+  $('#dataWegameDisconnect')?.addEventListener('click', disconnectWegame);
   $('#emptyDemoButton').addEventListener('click', loadDemo);
-  $('#refreshQrButton').addEventListener('click', openLogin);
-  $('#cancelQrButton').addEventListener('click', cancelQr);
-  $$('.login-provider').forEach((button) => button.addEventListener('click', () => switchLoginProvider(button.dataset.provider)));
+  $('#wegameConnectBtn')?.addEventListener('click', openWegameLogin);
+  $('#wegameSyncBtn')?.addEventListener('click', syncWegameCareer);
+  $('#wegameDisconnectBtn')?.addEventListener('click', disconnectWegame);
+  $('#wegameCancelQrButton')?.addEventListener('click', cancelWegameQr);
+  $$('[data-wegame-provider]').forEach((button) => button.addEventListener('click', () => setWegameProvider(button.dataset.wegameProvider)));
   $('#formatHelpButton').addEventListener('click', () => openModal('formatModal'));
   $('#downloadTemplateButton').addEventListener('click', downloadTemplate);
   $('#settingsButton').addEventListener('click', () => openModal('settingsModal'));
@@ -1286,10 +1833,6 @@ function bindEvents() {
   $('#saveSettingsButton').addEventListener('click', saveSettings);
   $('#modalSettingTheme').addEventListener('change', previewSettings);
   $('#modalSettingFontScale').addEventListener('change', previewSettings);
-  $('#settingRange').addEventListener('change', saveSettings);
-  $('#settingCompact').addEventListener('change', saveSettings);
-  $('#settingFontScale').addEventListener('change', saveSettings);
-  $('#settingSyncDays').addEventListener('change', saveSettings);
   $('#themeQuickButton').addEventListener('click', cycleTheme);
   $('#resetButton').addEventListener('click', () => confirmAction({
     title: '确认清除本机数据？', text: '这会删除全部战绩、个人档案与加密登录态。导出备份后也无法自动恢复，此操作不可撤销。', okText: '确认清除',
@@ -1299,7 +1842,7 @@ function bindEvents() {
   $('#deleteAccountCancel').addEventListener('click', () => closeModal('deleteAccountModal'));
   $$('.modal-backdrop,.drawer-backdrop,.confirm-backdrop').forEach((backdrop) => backdrop.addEventListener('click', (event) => {
     if (event.target !== backdrop) return;
-    if (backdrop.id === 'loginModal') cancelQr();
+    if (backdrop.id === 'wegameLoginModal') cancelWegameQr();
     else closeModal(backdrop.id);
   }));
   document.addEventListener('keydown', (event) => {
@@ -1307,27 +1850,32 @@ function bindEvents() {
       const open = $$('.modal-backdrop:not([hidden]),.drawer-backdrop:not([hidden]),.confirm-backdrop:not([hidden])');
       if (open.length) {
         const top = open.at(-1);
-        if (top.id === 'loginModal') cancelQr(); else closeModal(top.id);
+        if (top.id === 'wegameLoginModal') cancelWegameQr();
+        else closeModal(top.id);
+      } else if (!$('#mapDetailView').hidden) {
+        closeMapDetail();
       }
     }
   });
-  api.onQrCreated(({ image, provider }) => {
-    if (provider && provider !== state.loginProvider) return;
-    $('#qrImage').src = image;
-    $('#qrImage').hidden = false;
-    $('#qrPlaceholder').hidden = true;
-    $('#qrExpired').hidden = true;
-    $('#qrStatus').innerHTML = `<span class="status-dot"></span><span>等待${provider === 'qq' ? 'QQ' : '微信'}扫码</span>`;
-    $('#loginWarning').hidden = true;
+  api.onWegameQrCreated?.(({ image, provider }) => {
+    $('#wegameQrImage').src = image;
+    $('#wegameQrImage').hidden = false;
+    $('#wegameQrPlaceholder').hidden = true;
+    const name = provider === 'qq' ? 'QQ' : '微信';
+    $('#wegameQrStatus').innerHTML = `<span class="status-dot"></span><span>等待${name}扫码</span>`;
+    $('#wegameLoginWarning').hidden = true;
   });
-  api.onQrStatus(({ status, message, provider }) => {
-    if (provider && provider !== state.loginProvider) return;
-    $('#qrStatus').innerHTML = status === 'scanned' ? '<span class="status-dot" style="background:var(--gold)"></span><span>已扫码，请在手机上确认</span>' : status === 'confirming' ? '<span class="spinner"></span><span>正在读取账号与战绩…</span>' : `<span class="status-dot"></span><span>${esc(message)}</span>`;
-    setSteps(status === 'scanned' || status === 'confirming' || status === 'success' ? 2 : 1);
+  api.onWegameQrStatus?.(({ status, message }) => {
+    $('#wegameQrStatus').innerHTML = status === 'scanned'
+      ? '<span class="status-dot" style="background:var(--gold)"></span><span>已扫码，请在手机上确认</span>'
+      : status === 'confirming'
+        ? '<span class="spinner"></span><span>正在读取 WeGame 票据…</span>'
+        : `<span class="status-dot"></span><span>${esc(message)}</span>`;
   });
-  api.onSyncProgress(({ fetched, total }) => {
-    setSteps(3);
-    $('#qrStatus').innerHTML = `<span class="spinner"></span><span>正在同步战绩${total ? ` · ${fetched}/${total}` : ` · 已获取 ${fetched} 场`}</span>`;
+  api.onWegameSyncProgress?.(({ done, total, name }) => {
+    const progress = $('#wegameProgress');
+    progress.hidden = false;
+    progress.textContent = `正在同步赛幕 ${done}/${total} · ${name || ''}`;
   });
   api.onDataChanged(setState);
   api.onSettingsChanged((settings) => {
@@ -1341,18 +1889,17 @@ function bindEvents() {
 }
 
 async function saveSettings() {
-  const modalOpen = !$('#settingsModal').hidden;
-  const previous = state.data.settings || {};
+  // 重复的设置控件已只保留在偏好设置弹窗里，保存一律读弹窗真值。
   const patch = {
-    theme: modalOpen ? $('#modalSettingTheme').value : (previous.theme || 'dark'),
-    defaultRange: Number((modalOpen ? $('#modalSettingRange') : $('#settingRange')).value),
-    compactRows: (modalOpen ? $('#modalSettingCompact') : $('#settingCompact')).checked,
-    reduceMotion: modalOpen ? $('#modalSettingMotion').checked : Boolean(previous.reduceMotion),
-    pageSize: Number(modalOpen ? $('#modalSettingPageSize').value : (previous.pageSize || 10)),
-    syncDays: Number((modalOpen ? $('#modalSettingSyncDays') : $('#settingSyncDays')).value),
-    syncPages: Number(modalOpen ? $('#modalSettingSyncPages').value : (previous.syncPages || 12)),
-    defaultMode: modalOpen ? $('#modalSettingMode').value : (previous.defaultMode || 'all'),
-    fontScale: (modalOpen ? $('#modalSettingFontScale') : $('#settingFontScale')).value,
+    theme: $('#modalSettingTheme').value,
+    defaultRange: Number($('#modalSettingRange').value),
+    compactRows: $('#modalSettingCompact').checked,
+    reduceMotion: $('#modalSettingMotion').checked,
+    pageSize: Number($('#modalSettingPageSize').value),
+    syncDays: Number($('#modalSettingSyncDays').value),
+    syncPages: Number($('#modalSettingSyncPages').value),
+    defaultMode: $('#modalSettingMode').value,
+    fontScale: $('#modalSettingFontScale').value,
   };
   try {
     const settings = await api.saveSettings(patch);
@@ -1367,7 +1914,7 @@ async function saveSettings() {
     renderAll();
     // 保存成功：清空预览快照，让关闭弹窗时不再还原。
     settingsPreview = null;
-    if (modalOpen) closeModal('settingsModal');
+    closeModal('settingsModal');
     toast('偏好设置已保存。');
   } catch (error) { toast(error.message, 'error'); }
 }
@@ -1391,13 +1938,18 @@ async function init() {
     const [data, assets] = await Promise.all([api.getState(), api.getAssets()]);
     state.data = data;
     state.assets = assets;
+    A.registerSeasonLabels(data.careerSeasons);
     buildAliasIndex(assets);
     state.filters.days = Number(data.settings?.defaultRange ?? 180);
     state.filters.mode = data.settings?.defaultMode || 'all';
     state.pageSize = Number(data.settings?.pageSize) || 10;
     applyTheme({ theme: data.settings?.theme || 'dark', dark: data.themeDark });
     renderAll();
-    if (data.credential?.linked && !data.isDemo && data.matches.length) {
+    loadAboutInfo();
+    if (data.wegameCredential?.expired) {
+      // 右下角直接给出「重新扫码」按钮，进软件第一眼就能恢复授权。
+      notifyWegameExpired();
+    } else if (data.wegameCredential?.linked && !data.isDemo && data.matches.length) {
       toast(`欢迎回来，${data.profile?.gameName || '玩家'}。`);
     }
   } catch (error) {

@@ -8,6 +8,18 @@ const raw = [
   { battle_id: '3', game_enum: 'unrated', used_map: { name: '霓虹町' }, hero_name: '猎枭', result_title: '获胜', kda: '10/5/10', score_avg: 180, round_won: 13, round_fail: 6, time: '2026-12-04T10:00:00+08:00' },
 ];
 
+test('maps rank tiers to Chinese rank names', () => {
+  assert.equal(A.rankLabel(0), '未定级');
+  assert.equal(A.rankLabel(3), '黑铁一');
+  assert.equal(A.rankLabel(5), '黑铁三');
+  assert.equal(A.rankLabel(7), '青铜二');
+  assert.equal(A.rankLabel(13), '黄金二');
+  assert.equal(A.rankLabel(21), '超凡一');
+  assert.equal(A.rankLabel(24), '神话一');
+  assert.equal(A.rankLabel(27), '辐能战魂');
+  assert.equal(A.rankLabel(null), '未定级');
+});
+
 test('normalizes raw Mval fields', () => {
   const matches = A.normalizeMatches(raw);
   assert.equal(matches.length, 3);
@@ -48,6 +60,24 @@ test('merge deduplicates by match id', () => {
   const merged = A.mergeMatches(matches, [{ ...matches[0], acs: 300 }]);
   assert.equal(merged.length, 3);
   assert.equal(merged[0].acs, 300);
+});
+
+test('repeat sync keeps older matches of the same account', () => {
+  const old = { id: 'old', startedAt: '2026-10-01T12:00:00Z', subject: 'subject-a', kills: 10 };
+  const shared = { id: 'shared', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', kills: 12 };
+  const fresh = { id: 'shared', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', kills: 20 };
+  const merged = A.mergeSyncedMatches([old, shared], [fresh], 'subject-a', 'subject-a');
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].kills, 20);
+  assert.equal(merged[1].id, 'old');
+});
+
+test('switching account does not mix previous subject matches', () => {
+  const old = { id: 'old', startedAt: '2026-10-01T12:00:00Z', subject: 'subject-a', kills: 10 };
+  const fresh = { id: 'new', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-b', kills: 20 };
+  const merged = A.mergeSyncedMatches([old], [fresh], 'subject-b', 'subject-a');
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, 'new');
 });
 
 test('parses Mval short dates in the current year', () => {
@@ -100,7 +130,20 @@ test('assigns season from startedAt using official act anchors', () => {
   assert.equal(A.normalizeMatch({ time: '2026-12-06T10:00:00+08:00' }).season, '2026-a6');
   assert.equal(A.normalizeMatch({ time: '2026-05-10T10:00:00+08:00' }).season, '2026-a3');
   assert.equal(A.normalizeMatch({ time: '2026-01-05T10:00:00+08:00' }).season, '2025-a6');
-  assert.equal(A.seasonLabel('2026-a6'), '2026赛季 · 第六幕');
+  assert.equal(A.seasonLabel('2026-a6'), 'V26第六幕');
+});
+
+test('uses registered WeGame season names and short axis labels', () => {
+  A.registerSeasonLabels([{ sid: 'uuid-act-6', name: '2026赛季 第六幕' }]);
+  assert.equal(A.seasonLabel('uuid-act-6'), 'V26第六幕');
+  assert.equal(A.shortSeasonName('2025赛季 第二幕'), 'V25第二幕');
+  A.registerSeasonLabels([]);
+});
+
+test('treats zero kast as placeholder, not a true value', () => {
+  assert.equal(A.validKast(0), null);
+  assert.equal(A.validKast(71.9), 71.9);
+  assert.equal(A.normalizeMatch({ kda: '20/10/5', kast: 0 }).kast, null);
 });
 
 test('filters matches by season', () => {
@@ -202,6 +245,36 @@ test('reads real Mval scoreboard fields: used_agent, head_shots_rate, damage and
   assert.equal(rival.agent, '不死鸟');
   assert.equal(rival.team, '敌方');
   assert.equal(rival.rating, 489);
+});
+
+test('WeGame performanceScore is ACS, not an independent rating', () => {
+  const match = A.normalizeMatch({
+    battle_id: 'wg-acs',
+    game_enum: 'competitive',
+    time: '2026-11-07 15:11:03',
+    kda: '18/9/7',
+    acs: 348.95,
+    performanceScore: '348.95069892664304',
+    statsScore: '6281',
+    statsRoundsPlayed: 18,
+  });
+  assert.equal(match.acs, 349);
+  assert.equal(match.rating, null);
+});
+
+test('weaponsFromEvents derives KPR from covered rounds, not whole-match rounds', () => {
+  const events = [
+    { killer: 'me', weaponId: 'aaaa', roundNum: 9 },
+    { killer: 'me', weaponId: 'aaaa', roundNum: 10 },
+    { killer: 'other', weaponId: 'aaaa', roundNum: 10 },
+    { killer: 'me', weaponId: 'bbbb', roundNum: 11 },
+  ];
+  const rows = A.weaponsFromEvents(events, 'me', { aaaa: '幻影', bbbb: '鬼魅' }, 3);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].name, '幻影');
+  assert.equal(rows[0].kills, 2);
+  assert.equal(rows[0].rounds, 3);
+  assert.equal(rows[0].kpr, 2 / 3);
 });
 
 test('season table covers years before 2025', () => {
@@ -367,4 +440,111 @@ test('weaponSummary exposes per-weapon ADR without inventing weapon KDR', () => 
   ]);
   assert.equal(list[0].adr, 60);
   assert.equal(list[0].kdr, null);
+});
+
+test('heatmapPoints maps kill and death events with map multipliers', () => {
+  const mapMeta = { xMultiplier: 0.0001, xScalarToAdd: 0.5, yMultiplier: -0.0001, yScalarToAdd: 0.5 };
+  const matches = [{
+    id: 'm1', map: '亚海悬城', subject: 'me',
+    killEvents: [
+      { killer: 'me', victim: 'x', x: 1000, y: -2000, deathX: 3000, deathY: 1000 },
+      { killer: 'x', victim: 'me', x: 3000, y: 1000 },
+      { killer: 'other', victim: 'other', x: 1000, y: 1000 },
+    ],
+  }];
+  const kills = A.heatmapPoints(matches, { map: '亚海悬城', subject: 'me', type: 'kill', mapMeta });
+  assert.equal(kills.length, 1);
+  assert.equal(kills[0].x, 0.6);
+  assert.equal(kills[0].y, 0.7);
+  const deaths = A.heatmapPoints(matches, { map: '亚海悬城', subject: 'me', type: 'death', mapMeta });
+  assert.equal(deaths.length, 1);
+  assert.equal(deaths[0].approximate, true);
+  assert.equal(deaths[0].x, 0.8);
+  assert.equal(deaths[0].y, 0.4);
+  assert.equal(A.heatmapPoints(matches, { map: '亚海悬城', subject: 'me', type: 'kill', mapMeta: null }).length, 0);
+});
+
+test('normalizeMatch keeps locally stored kill events for heatmaps', () => {
+  const match = A.normalizeMatch({ battle_id: 'k1', killEvents: [{ killer: 'me', x: 1, y: 2 }], subject: 'me' });
+  assert.equal(match.subject, 'me');
+  assert.equal(match.killEvents.length, 1);
+});
+
+test('analytics exports every helper used by the WeGame sync IPC', () => {
+  // 主进程 wegame:syncBattles 依赖 normalizeMatch/normalizePlayer，
+  // 漏删导出会让扫码成功后同步整条链路报 TypeError。
+  for (const name of ['normalizeMatch', 'normalizeMatches', 'normalizePlayer', 'mergeMatches']) {
+    assert.equal(typeof A[name], 'function', `${name} must be exported`);
+  }
+  const player = A.normalizePlayer({ name: '捷风', kills: 12, deaths: 8, assists: 3 }, 0, {});
+  assert.equal(player.name, '捷风');
+});
+
+test('mapPoint uses callout bounds so every official callout lands inside the minimap', () => {
+  // 官方 x/yScalarToAdd 对隐世修所会把全部点算到图外（实测 0/21），
+  // callouts 是地图自带的真值点，按它的范围归一化才能与底图重合。
+  const meta = {
+    xMultiplier: 0.000075, yMultiplier: -0.000075, xScalarToAdd: 1.09345, yScalarToAdd: 0.642728,
+    callouts: [
+      { location: { x: -3357, y: -12715 } },
+      { location: { x: 6721, y: -2643 } },
+      { location: { x: 3100, y: -4683 } },
+    ],
+  };
+  for (const callout of meta.callouts) {
+    const point = A.mapPoint(callout.location.x, callout.location.y, meta);
+    assert.ok(point, `callout ${callout.location.x} must map inside`);
+    assert.ok(point.x >= 0 && point.x <= 1);
+    assert.ok(point.y >= 0 && point.y <= 1);
+  }
+  assert.ok(A.mapPoint(-9000, -13000, meta) === null, 'points outside map bounds stay unrendered');
+  assert.ok(A.mapBounds(meta).xmin < -3357);
+});
+
+test('callout-based mapping rotates to match the displayIcon minimap', () => {
+  const meta = {
+    xMultiplier: 0.000075, yMultiplier: -0.000075, xScalarToAdd: 0, yScalarToAdd: 0,
+    callouts: [
+      { location: { x: -1000, y: -1000 } }, { location: { x: 1000, y: 1000 } },
+      { location: { x: -1000, y: 1000 } }, { location: { x: 1000, y: -1000 } },
+    ],
+  };
+  const point = A.mapPoint(1000, 0, meta);
+  // 先按 bounds 归一化得到 (0.98, 0.5)，displayIcon 需再做反对角变换 -> (0.5, 0.02)。
+  assert.ok(Math.abs(point.x - 0.5) < 0.01);
+  assert.ok(Math.abs(point.y - 0.02) < 0.01);
+});
+
+test('minimap mask drops points outside the grey map silhouette', () => {
+  const meta = { callouts: [{ location: { x: 0, y: 0 } }, { location: { x: 1000, y: 1000 } }] };
+  const matches = [{
+    id: 'm1', map: '测试', subject: 'me',
+    killEvents: [
+      { killer: 'me', victim: 'other', x: 200, y: 200 },
+      { killer: 'me', victim: 'other', x: 800, y: 800 },
+    ],
+  }];
+  const mask = Array.from({ length: 64 }, () => '0'.repeat(32) + '1'.repeat(32));
+  const points = A.heatmapPoints(matches, { map: '测试', subject: 'me', mapMeta: meta, mask });
+  assert.equal(points.length, 1);
+  assert.ok(points[0].x > 0.5);
+});
+
+test('weaponsFromEvents aggregates only self kills with known weapon ids', () => {
+  const events = [
+    { killer: 'me', weaponId: 'aa-bb' },
+    { killer: 'me', weaponId: 'aa-bb' },
+    { killer: 'me', weaponId: 'cc-dd' },
+    { killer: 'other', weaponId: 'aa-bb' },
+    { killer: 'me', weaponId: 'unknown' },
+    { killer: 'me' },
+  ];
+  const rows = A.weaponsFromEvents(events, 'me', { 'aa-bb': '狂徒', 'cc-dd': '幻影' });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].name, '狂徒');
+  assert.equal(rows[0].kills, 2);
+  assert.equal(rows[1].name, '幻影');
+  assert.equal(rows[1].kills, 1);
+  assert.equal(A.weaponsFromEvents(events, null, { 'aa-bb': '狂徒' }).length, 0);
+  assert.equal(A.weaponsFromEvents(null, 'me', {}).length, 0);
 });

@@ -38,15 +38,16 @@
       <nav class="nav">
         <button class="nav-item" data-page="data"><span data-icon="database"></span><span>数据管理</span></button>
         <button class="nav-item" id="settingsButton"><span data-icon="settings"></span><span>偏好设置</span></button>
+        <button class="nav-item" data-page="about"><span data-icon="info"></span><span>关于</span></button>
       </nav>
       <div class="sidebar-spacer"></div>
       <div class="privacy-note"><span data-icon="shield"></span><div><strong>本地优先</strong><p>登录凭据加密保存在你的电脑，不上传服务器。</p></div></div>
       <button class="account-card" id="accountCard">
         <div class="avatar" id="sidebarAvatar">S</div>
-        <div class="account-copy"><strong id="sidebarName">未连接账号</strong><span id="sidebarRank">连接掌上无畏契约</span></div>
+        <div class="account-copy"><strong id="sidebarName">未连接账号</strong><span id="sidebarRank">扫码连接 WeGame</span></div>
         <span class="account-chevron" data-icon="chevronRight"></span>
       </button>
-      <div class="version">v1.9.6 <span>·</span> 非官方个人工具</div>
+      <div class="version">v1.21.0 <span>·</span> 非官方个人工具</div>
     </aside>
 
     <main class="main">
@@ -79,8 +80,8 @@
       <div class="empty-state" id="emptyState" hidden>
         <div class="empty-art"><div class="empty-ring"></div><span data-icon="crosshair"></span></div>
         <h2>你的战绩，值得被认真记录</h2>
-        <p>扫码连接掌上无畏契约，或导入一份战绩 JSON，开始建立属于你的战斗档案。</p>
-        <div class="empty-actions"><button class="button primary" id="emptyConnectButton"><span data-icon="wechat"></span>连接掌上无畏契约</button><button class="button ghost" id="emptyDemoButton">先看看示例</button></div>
+        <p>用微信或 QQ 扫码连接 WeGame，或导入一份战绩 JSON，开始建立属于你的战斗档案。</p>
+        <div class="empty-actions"><button class="button primary" id="emptyConnectButton"><span data-icon="wechat"></span>扫码连接 WeGame</button><button class="button ghost" id="emptyDemoButton">先看看示例</button></div>
       </div>
 
       <div id="pageContent">
@@ -110,7 +111,7 @@
           <div class="analytics-grid">
             <article class="panel chart-panel">
               <div class="panel-heading"><div><span class="section-kicker">FORM TRACKER</span><h3 id="chartTitle">ACS 状态走势</h3></div><div class="chart-legend"><span class="legend-line" id="chartLegendDot"></span><span id="chartLegendLabel">场均 ACS</span> <span class="chart-average" id="chartAverage">均值 —</span></div></div>
-              <div class="chart-switch"><button data-metric="acs" class="active">战斗评分 ACS</button><button data-metric="rating">表现评分</button><span id="chartRangeNote">最近 14 场</span></div>
+              <div class="chart-switch"><button data-metric="acs" class="active">ACS</button><button data-metric="rating">表现评分</button><span id="chartRangeNote">最近 14 场</span></div>
               <div class="line-chart" id="acsChart"></div>
               <div class="chart-footer"><span id="chartFooterLeft">按对局顺序</span><span id="chartSummary">暂无数据</span></div>
             </article>
@@ -133,8 +134,9 @@
         </section>
 
         <section class="page" id="page-maps" hidden>
-          <div class="section-intro"><div><span class="section-kicker">MAP BY MAP</span><h2>每张地图，都有你的主场</h2><p>按当前筛选范围比较地图胜率、KD、KDA 与 ACS。</p></div><div class="sort-control"><span>排序</span><select id="mapSort"><option value="count">场次最多</option><option value="winRate">胜率最高</option><option value="kd">KD 最高</option><option value="acs">ACS 最高</option></select></div></div>
+          <div class="section-intro" id="mapIntro"><div><span class="section-kicker">MAP BY MAP</span><h2>每张地图，都有你的主场</h2><p>先看每张图的胜率与攻守表现；点开任意地图，进入二级页查看击杀 / 死亡热力图与逐英雄明细。</p></div><div class="sort-control"><span>排序</span><select id="mapSort"><option value="count">场次最多</option><option value="winRate">胜率最高</option><option value="kd">KD 最高</option><option value="acs">ACS 最高</option></select></div></div>
           <div class="map-analysis-grid" id="mapAnalysis"></div>
+          <div id="mapDetailView" hidden></div>
         </section>
 
         <section class="page" id="page-agents" hidden>
@@ -143,19 +145,25 @@
         </section>
 
         <section class="page" id="page-career" hidden>
-          <div class="career-hero panel">
-            <div class="career-rank"><div class="rank-emblem large" id="careerRankEmblem"></div><div><span class="section-kicker">CAREER PROFILE</span><h2 id="careerRank">段位未同步</h2><p id="careerMeta">连接账号后展示生涯数据</p></div></div>
-            <div class="career-badges" id="careerBadges"></div>
-          </div>
           <div class="section-heading"><div><span class="section-kicker">CAREER TOTALS</span><h2>生涯总数据</h2></div><span class="pill" id="careerTotalNote">仅竞技模式</span></div>
           <div class="metric-grid" id="careerMetricGrid"></div>
+          <div class="section-heading"><div><span class="section-kicker">FULL CAREER · WEGAME</span><h2>全赛幕生涯（WeGame）</h2></div><span class="pill" id="wegameBadge">未连接</span></div>
+          <div class="panel wegame-panel" id="wegamePanel">
+            <div class="wegame-intro">
+              <div><strong>一个码读取全生涯 + 竞技对局</strong><span id="wegameHint">WeGame 是唯一登录方式。一次同步：逐赛幕汇总（场次/胜率/KDA/ACS/KAST/爆头率/首杀/段位）+ 竞技对局明细（KDA/战斗评分/地图/英雄/首杀/逐回合攻守/十人记分板/击杀与死亡坐标热力图）。WeGame 不提供单场 KAST、每武器爆头率与单场 ADR，这些项显示「—」不估算。</span></div>
+              <div class="wegame-actions"><button class="button primary small" id="wegameConnectBtn">扫码连接 WeGame</button><button class="button ghost small" id="wegameSyncBtn" hidden>同步全赛幕与对局</button><button class="button ghost small" id="wegameDisconnectBtn" hidden>断开</button></div>
+            </div>
+            <div class="wegame-progress" id="wegameProgress" hidden></div>
+            <div class="wegame-filter" id="careerSeasonFilterRow"><label for="careerSeasonSelect">查看赛幕</label><select id="careerSeasonSelect"><option value="all">全部赛幕</option></select></div>
+            <div class="wegame-seasons" id="wegameSeasons"></div>
+          </div>
           <div class="section-heading"><div><span class="section-kicker">FORM BY SEASON</span><h2>分赛幕状态走势</h2></div><div class="chart-switch" id="careerTrendSwitch"><button data-metric="acs" class="active">ACS</button><button data-metric="adr">ADR</button><button data-metric="rating">表现评分</button><button data-metric="hs">爆头率</button><button data-metric="kd">KD</button><button data-metric="winRate">胜率</button></div></div>
           <div id="careerTrends"></div>
           <div class="section-heading" style="margin-top:24px"><div><span class="section-kicker">BY SEASON</span><h2>分赛幕数据</h2></div><span class="pill">仅竞技模式 · 按国服赛幕开启日划分</span></div>
           <div id="careerSeasons"></div>
           <div class="section-heading"><div><span class="section-kicker">RANK HISTORY</span><h2>段位记录</h2></div></div>
           <div class="panel table-panel"><div id="careerRankHistory"></div></div>
-          <p class="panel-footnote" style="margin-top:14px">生涯统计只取竞技模式，避免乱斗/极速等模式的整场总分污染 ACS 与 ADR。掌瓦战绩接口只保留近 2 个月明细，因此分幕数据只覆盖当前与上一赛幕。ADR 来自记分板「回合伤害」，样本数已标注；KAST 当前接口未提供，显示「—」。</p>
+          <p class="panel-footnote" style="margin-top:14px">只扫 WeGame 一个码：上方「全赛幕生涯」按官方赛幕读汇总真值，下方「生涯总数据 / 分赛幕状态走势 / 分赛幕数据」用同步下来的竞技对局明细，全部同源。WeGame 不提供单场 KAST、每武器爆头率与单场 ADR，这些项显示「—」不估算。</p>
         </section>
 
         <section class="page" id="page-data" hidden>
@@ -164,43 +172,72 @@
             <span class="data-hero-icon" data-icon="shield"></span>
           </div>
           <div class="data-grid">
-            <article class="panel source-card"><div class="source-icon wechat" data-icon="wechat"></div><span class="pill">推荐</span><h3>掌上无畏契约</h3><p>使用微信扫码授权，同步账号近期端游战绩。登录态通常约 3 天过期。</p><button class="button primary" id="dataConnectButton">扫码连接</button><button class="text-button" id="dataSyncButton">立即同步 <span data-icon="refresh"></span></button><button class="text-button" id="enrichButton">补全真实爆头率 / ADR <span data-icon="crosshair"></span></button><button class="text-button" id="enrichRoundsButton">补全攻守回合 / KAST / 武器 <span data-icon="refresh"></span></button><button class="text-button" id="logoutButton">解除账号绑定</button></article>
+            <article class="panel source-card"><div class="source-icon" data-icon="shield"></div><span class="pill">唯一登录方式</span><h3>WeGame</h3><p>微信或 QQ 扫码，一次同步全赛幕汇总 + 竞技对局明细（逐回合攻守、十人记分板、击杀与死亡坐标热力图）。票据只存本机。</p><button class="button primary" id="dataWegameConnect">扫码连接 WeGame</button><div class="data-wegame-status" id="dataWegameStatus">尚未连接 WeGame。</div><button class="text-button" id="dataWegameSync">立即同步战绩与全赛幕 <span data-icon="refresh"></span></button><button class="text-button" id="dataWegameDisconnect">断开 WeGame 授权</button></article>
             <article class="panel source-card"><div class="source-icon" data-icon="file"></div><h3>战绩文件导入</h3><p>导入 VALOSCOPE JSON 备份，或符合字段规范的自定义战绩文件。</p><button class="button ghost" id="dataImportButton">选择 JSON 文件</button><button class="text-button" id="formatHelpButton">查看字段格式 <span data-icon="arrowRight"></span></button></article>
             <article class="panel source-card"><div class="source-icon" data-icon="download"></div><h3>备份与迁移</h3><p>把当前账号的对局数据导出为 JSON，换电脑或重装前可以先备份。</p><button class="button ghost" id="exportButton">导出战绩备份</button><div class="source-stat" id="dataStat">0 场对局 · 0 KB</div></article>
-            <article class="panel source-card"><div class="source-icon" data-icon="file"></div><h3>精美分析报告</h3><p>仅竞技模式的洞察型报告：一句话速览、擅长特工/定位/地图、待提升项、攻守胜率、跨赛幕成长曲线与武器分析，配图可视化。可导出 PDF 或长图 PNG。</p><button class="button primary" id="reportPdfButton">导出 PDF 报告</button><button class="button ghost" id="reportImageButton" style="margin-top:8px">导出图片报告</button><div class="source-stat" id="reportStat">基于当前已同步的全部竞技对局</div></article>
+            <article class="panel source-card"><div class="source-icon" data-icon="file"></div><h3>分析报告</h3><p>仅竞技模式的洞察型报告：一句话速览、擅长特工/定位/地图、待提升项、攻守胜率、跨赛幕成长曲线与武器分析，配图可视化。可导出 PDF 或长图 PNG。</p><div class="report-range"><label for="reportRange">统计时间</label><select id="reportRange"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option><option value="180" selected>近半年</option><option value="0">全部时间</option></select></div><button class="button primary" id="reportPdfButton">导出 PDF 报告</button><button class="button ghost" id="reportImageButton" style="margin-top:8px">导出图片报告</button><div class="source-stat" id="reportStat">基于当前已同步的全部竞技对局</div></article>
           </div>
           <article class="panel settings-panel">
             <div class="panel-heading"><div><span class="section-kicker">PREFERENCES</span><h3>使用偏好</h3></div><button class="button ghost small" id="openSettingsButton">更多设置</button></div>
-            <div class="setting-row"><div><strong>默认时间范围</strong><span>打开软件时使用的统计范围</span></div><select id="settingRange"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option><option value="180">近半年</option><option value="0">全部时间</option></select></div>
-            <div class="setting-row"><div><strong>界面字号</strong><span>小号 / 标准 / 大号 / 特大</span></div><select id="settingFontScale"><option value="small">小号</option><option value="normal">标准</option><option value="large">大号</option><option value="xlarge">特大</option></select></div>
-            <div class="setting-row"><div><strong>紧凑战绩列表</strong><span>在一屏内显示更多对局</span></div><label class="switch"><input type="checkbox" id="settingCompact" /><span></span></label></div>
-            <div class="setting-row"><div><strong>同步时间窗口</strong><span>每次同步最多回溯多久的战绩</span></div><select id="settingSyncDays"><option value="30">近 30 天</option><option value="90">近 90 天</option><option value="180">近半年</option><option value="365">近一年</option><option value="3650">全部生涯（受页数上限约束）</option></select></div>
+            <p class="panel-footnote" style="margin:0 0 4px">时间范围、字号、紧凑列表与同步窗口已统一收进「偏好设置」，这里只保留清数据入口。</p>
             <div class="setting-row danger-row"><div><strong>清除本机数据</strong><span>删除战绩与加密登录态，此操作不可撤销</span></div><button class="button danger" id="resetButton">清除数据</button></div>
           </article>
-          <div class="disclaimer"><span data-icon="info"></span><p>VALOSCOPE 是非官方个人工具，与 Riot Games、腾讯游戏无关联。国服暂无公开战绩 API，扫码功能使用掌上无畏契约私有接口，可能因官方调整而失效；软件不会读取游戏内存、注入进程或提供赛前对手分析。</p></div>
+          <div class="disclaimer"><span data-icon="info"></span><p>VALOSCOPE 是非官方个人工具，与 Riot Games、腾讯游戏无关联。国服暂无公开战绩 API，扫码功能使用 WeGame 网页私有接口，可能因官方调整而失效；软件不会读取游戏内存、注入进程或提供赛前对手分析。</p></div>
+        </section>
+
+        <section class="page" id="page-about" hidden>
+          <div class="about-hero panel">
+            <div class="about-mark" data-icon="info"></div>
+            <div><span class="section-kicker">ABOUT VALOSCOPE</span><h2>关于 VALOSCOPE 无畏档案</h2><p>把一场场比赛，变成看得见的成长。个人自用的战绩记录与分析工具。</p></div>
+            <span class="pill" id="aboutVersion">v1.26.0</span>
+          </div>
+          <div class="about-grid">
+            <article class="panel about-card">
+              <div class="about-card-head"><div class="source-icon" data-icon="refresh"></div><div><span class="section-kicker">UPDATE</span><h3>检查更新</h3></div></div>
+              <p>从 GitHub 官方仓库检测最新版本。当前版本 <strong id="aboutCurrentVersion">—</strong>，检测到新版本后可在软件内下载官方安装包并打开安装程序，也可前往 Releases 手动下载。</p>
+              <div class="update-result" id="updateResult">点击「检查更新」获取当前版本信息。</div>
+              <div class="about-actions"><button class="button primary" id="checkUpdateButton">检查更新</button><button class="button ghost" id="downloadUpdateButton" hidden>下载最新版</button></div>
+            </article>
+            <article class="panel about-card">
+              <div class="about-card-head"><div class="source-icon" data-icon="shield"></div><div><span class="section-kicker">DISCLAIMER</span><h3>免责声明</h3></div></div>
+              <div class="about-legal">
+                <p>VALOSCOPE 是由个人开发者维护的<strong>非官方</strong>数据统计工具，与 Riot Games、腾讯游戏及 WeGame 官方无任何隶属、授权或合作关系。文中出现的游戏名称、商标与图像归各自权利人所有。</p>
+                <p>本软件仅用于<strong>个人查看与管理自己的战绩</strong>：通过你本人扫码授权读取 WeGame 账号数据，所有战绩与登录凭据<strong>只保存在本机</strong>，不上传第三方服务器，不读取游戏内存、不注入游戏进程、不提供对手分析或任何竞技辅助功能。</p>
+                <p>国服暂无官方公开战绩接口，软件依赖的 WeGame 网页接口可能随官方调整而变更或失效，由此带来的数据缺失或功能中断，作者不承担责任。ACS、表现评分、KAST 等指标为接口真值或由真值派生的参考值，仅供自我复盘，不代表官方统计口径。</p>
+                <p>使用本软件即表示你已理解：数据仅供参考，请自行判断其准确性；因使用本软件产生的任何直接或间接损失，作者在法律允许范围内不承担责任。</p>
+              </div>
+            </article>
+            <article class="panel about-card">
+              <div class="about-card-head"><div class="source-icon" data-icon="heart"></div><div><span class="section-kicker">CONTACT</span><h3>联系作者</h3></div></div>
+              <p>有建议、问题或想聊聊数据，欢迎通过下面两种方式找到我。</p>
+              <div class="about-contact">
+                <a class="contact-link" id="authorBilibili" href="https://space.bilibili.com/3546611561007917" target="_blank" rel="noopener noreferrer"><span data-icon="file"></span><div><strong>B 站主页</strong><span>space.bilibili.com/3546611561007917</span></div><span data-icon="arrowRight"></span></a>
+                <a class="contact-link" id="authorEmail" href="mailto:peaprika@gmail.com"><span data-icon="info"></span><div><strong>电子邮箱</strong><span>peaprika@gmail.com</span></div><span data-icon="arrowRight"></span></a>
+              </div>
+            </article>
+          </div>
         </section>
       </div>
     </main>
   </div>
 
-  <div class="modal-backdrop" id="loginModal" hidden>
-    <div class="modal login-modal" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
-      <button class="modal-close" data-close="loginModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
-      <div class="login-visual"><div class="login-brand">VALOSCOPE</div><div class="login-orb"><img src="../assets/brand-avatar.png" alt="" /></div><h2>连接你的<br/>战斗档案</h2><p>安全扫码 · 本地加密 · 随时解绑</p><div class="login-points"><span data-icon="check"></span>只读取你的本人战绩<br/><span data-icon="check"></span>不读取游戏内存或进程<br/><span data-icon="check"></span>登录态不会上传服务器</div></div>
+  <div class="modal-backdrop" id="wegameLoginModal" hidden>
+    <div class="modal login-modal" role="dialog" aria-modal="true" aria-labelledby="wegameLoginTitle">
+      <button class="modal-close" data-close="wegameLoginModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+      <div class="login-visual"><div class="login-brand">WEGAME</div><div class="login-orb"><img src="../assets/brand-avatar.png" alt="" /></div><h2>解锁完整<br/>赛幕生涯</h2><p>微信 / QQ 扫码 · 全赛幕真值 · 本地加密</p><div class="login-points"><span data-icon="check"></span>逐赛幕读取场次与段位<br/><span data-icon="check"></span>竞技对局与击杀坐标<br/><span data-icon="check"></span>票据只存本机，不上传</div></div>
       <div class="login-form-side">
-        <span class="section-kicker">LINK ACCOUNT</span>
-        <h2 id="loginTitle">扫码连接掌上无畏契约</h2>
-        <p class="modal-subtitle" id="loginSubtitle">选择登录方式，扫描二维码并在手机上确认授权。</p>
-        <div class="login-providers" role="tablist" aria-label="登录方式">
-          <button class="login-provider active" data-provider="wechat" role="tab" aria-selected="true"><span data-icon="wechat"></span>微信扫码</button>
-          <button class="login-provider" data-provider="qq" role="tab" aria-selected="false"><span data-icon="qq"></span>QQ 扫码</button>
+        <span class="section-kicker">WEGAME LINK</span>
+        <h2 id="wegameLoginTitle">扫码连接 WeGame</h2>
+        <p class="modal-subtitle" id="wegameLoginSubtitle">选择扫码方式，在手机上确认 WeGame 网页登录。</p>
+        <div class="login-provider-tabs" role="tablist" aria-label="扫码方式">
+          <button class="login-provider active" data-wegame-provider="wechat" role="tab" aria-selected="true"><span data-icon="wechat"></span>微信扫码</button>
+          <button class="login-provider" data-wegame-provider="qq" role="tab" aria-selected="false"><span data-icon="qq"></span>QQ 扫码</button>
         </div>
-        <div class="qr-frame" id="qrFrame"><div class="qr-placeholder" id="qrPlaceholder"><span data-icon="wechat"></span><span>正在获取二维码…</span></div><img id="qrImage" alt="掌上无畏契约登录二维码" hidden/><div class="qr-corner tl"></div><div class="qr-corner tr"></div><div class="qr-corner bl"></div><div class="qr-corner br"></div><div class="qr-expired" id="qrExpired" hidden><span data-icon="refresh"></span><strong>二维码已过期</strong><button class="button primary small" id="refreshQrButton">刷新二维码</button></div></div>
-        <div class="qr-status" id="qrStatus"><span class="spinner"></span><span>等待二维码</span></div>
-        <div class="login-steps"><div class="active" id="stepScan"><span>1</span><span id="scanStepLabel">扫码</span></div><i></i><div id="stepConfirm"><span>2</span>手机确认</div><i></i><div id="stepSync"><span>3</span>同步战绩</div></div>
-        <button class="text-button centered" id="cancelQrButton">取消本次连接</button>
-        <div class="login-warning" id="loginWarning" hidden></div>
-        <div class="login-terms">国服暂无公开战绩接口，本功能使用掌上无畏契约私有通道，可能因官方调整而失效。请勿在公开设备上保存登录态。</div>
+        <div class="qr-frame" id="wegameQrFrame"><div class="qr-placeholder" id="wegameQrPlaceholder"><span data-icon="wechat"></span><span>正在获取二维码…</span></div><img id="wegameQrImage" alt="WeGame 登录二维码" hidden/><div class="qr-corner tl"></div><div class="qr-corner tr"></div><div class="qr-corner bl"></div><div class="qr-corner br"></div></div>
+        <div class="qr-status" id="wegameQrStatus"><span class="spinner"></span><span>等待二维码</span></div>
+        <button class="text-button centered" id="wegameCancelQrButton">取消本次连接</button>
+        <div class="login-warning" id="wegameLoginWarning" hidden></div>
+        <div class="login-terms">WeGame 是 VALOSCOPE 唯一登录方式。票据会过期，续期失败时会提示重新扫码；已同步的本机战绩不会丢失。</div>
       </div>
     </div>
   </div>
@@ -281,13 +318,6 @@
       <button class="modal-close" data-close="matchDrawer" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
       <div id="drawerContent"></div>
     </aside>
-  </div>
-
-  <div class="modal-backdrop" id="mapDetailModal" hidden>
-    <div class="modal map-detail-modal" role="dialog" aria-modal="true" aria-labelledby="mapDetailTitle">
-      <button class="modal-close" data-close="mapDetailModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
-      <div id="mapDetailContent"></div>
-    </div>
   </div>
 
   <div class="confirm-backdrop" id="confirmModal" hidden>

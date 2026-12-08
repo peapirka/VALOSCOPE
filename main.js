@@ -2,19 +2,126 @@ const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme } =
 const path = require('node:path');
 const fs = require('node:fs');
 const { AppStore } = require('./core/store');
-const { normalizeMatch, normalizeMatches, mergeMatches, seasonForStartedAt, SCORED_MODES } = require('./core/analytics');
+const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, weaponsFromEvents } = require('./core/analytics');
 const { createDemoData } = require('./core/demo');
 const mval = require('./core/mval');
-const { QrSession } = require('./core/qq-auth');
+const wegame = require('./core/wegame');
+const { ensureCardImage } = require('./core/playercard');
+const { checkForUpdate, isOfficialAssetUrl, RELEASES_URL } = require('./core/updater');
+const APP_VERSION = require('./package.json').version;
+
+// 软件内更新：只下载官方 GitHub Release 里的 exe 资产，完成后打开安装程序并退出本软件。
+// 不做静默安装、不执行安装包以外的脚本；安装步骤仍由用户确认。
+async function downloadReleaseAsset(url, fileName, onProgress) {
+  const rawUrl = String(url || '');
+  if (!isOfficialAssetUrl(rawUrl)) throw new Error('下载地址不是 VALOSCOPE 官方发布资产，已取消。');
+  const parsed = new URL(rawUrl);
+  const targetDir = app.getPath('downloads');
+  fs.mkdirSync(targetDir, { recursive: true });
+  const safeName = String(fileName || `VALOSCOPE-Setup-${APP_VERSION}.exe`)
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  const target = path.join(targetDir, safeName.endsWith('.exe') ? safeName : `${safeName}.exe`);
+  const response = await fetch(parsed.toString(), {
+    headers: { Accept: 'application/octet-stream', 'User-Agent': 'VALOSCOPE-Updater' },
+  });
+  if (!response?.ok) throw new Error(`下载失败：HTTP ${response?.status || '未知状态'}`);
+  const total = Number(response.headers?.get?.('content-length')) || 0;
+  const reader = response.body?.getReader?.();
+  if (!reader) throw new Error('当前环境不支持流式下载，请前往 Releases 手动下载。');
+  const stream = fs.createWriteStream(target);
+  let received = 0;
+  await new Promise((resolve, reject) => {
+    const pump = async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!stream.write(Buffer.from(value))) await new Promise((r) => stream.once('drain', r));
+          received += value.length;
+          onProgress?.({ received, total, percent: total ? Math.round(received * 100 / total) : null });
+        }
+        stream.end(resolve);
+      } catch (error) {
+        stream.destroy();
+        try { fs.unlinkSync(target); } catch { /* 文件可能还没创建 */ }
+        reject(error);
+      }
+    };
+    pump();
+  });
+  return target;
+}
+
+// 武器 uuid→中文名：从逐回合击杀事件（weaponId）聚合武器击杀，作为 GetWeapon 失败时的兜底。
+let WEAPON_NAMES = {};
+try {
+  const weaponsFile = path.join(__dirname, 'assets', 'weapons.json');
+  const weaponsJson = JSON.parse(fs.readFileSync(weaponsFile, 'utf8'));
+  for (const w of (Array.isArray(weaponsJson) ? weaponsJson : weaponsJson.data) || []) {
+    if (w && w.uuid && w.name) WEAPON_NAMES[String(w.uuid).toLowerCase()] = String(w.name);
+  }
+} catch { /* 武器表缺失时不做兜底，武器区留空不估算 */ }
+
+// 把 WeGame GetBattleDetail 的十人真值规整成记分板展示结构。
+// totalHeadshots/totalBodyshots/totalLegshots/totalDamage/firstKillCount/plantCount/
+// defuseCount/clutchCount 都是接口真值；kast 字段实测恒为 0 占位，留空不伪装。
+function normalizeWegameScoreboard(players, match, subject) {
+  const selfTeam = players.find((p) => String(p.subject || '') === String(subject || ''))?.team || null;
+  return (players || []).map((p, index) => {
+    const rounds = Number(p.statsRoundsPlayed) || Number(match.roundsWon || 0) + Number(match.roundsLost || 0) || 0;
+    const damage = Number(p.totalDamage);
+    const headshots = Number(p.totalHeadshots);
+    const bodyshots = Number(p.totalBodyshots);
+    const legshots = Number(p.totalLegshots);
+    const hits = (Number.isFinite(headshots) ? headshots : 0)
+      + (Number.isFinite(bodyshots) ? bodyshots : 0)
+      + (Number.isFinite(legshots) ? legshots : 0);
+    // 表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS）；
+    // ACS = 经典平均战斗分，按同场真值派生，两者不再共用同一个数。
+    const rating = Number(p.performanceScore) > 0
+      ? Number(p.performanceScore)
+      : Number(p.statsScore) > 0 && rounds > 0 ? Number(p.statsScore) / rounds : null;
+    const killBonus = Number(p.statsKills) || 0;
+    const assistBonus = Number(p.statsAssists) || 0;
+    const multiExtra = Number(p.tripleKillCount || 0) + 2 * Number(p.quadraKillCount || 0)
+      + 3 * Number(p.pentaKillCount || 0) + 4 * Number(p.sixKillCount || 0);
+    const acs = Number.isFinite(damage) && rounds > 0
+      ? (damage + killBonus * 110 + assistBonus * 25 + multiExtra * 50) / rounds
+      : null;
+    const player = normalizePlayer({
+      nickname: p.name,
+      role_name: p.name,
+      teamId: p.teamId,
+      characterId: p.characterId,
+      kills: p.kills ?? p.statsKills,
+      deaths: p.deaths ?? p.statsDeaths,
+      assists: p.assists ?? p.statsAssists,
+      acs,
+      adr: Number.isFinite(damage) && rounds > 0 ? damage / rounds : null,
+      hs: Number.isFinite(headshots) && hits > 0 ? (headshots / hits) * 100 : null,
+      firstKills: Number.isFinite(Number(p.firstKillCount)) ? Number(p.firstKillCount) : null,
+      plants: Number.isFinite(Number(p.plantCount)) ? Number(p.plantCount) : null,
+      defuses: Number.isFinite(Number(p.defuseCount)) ? Number(p.defuseCount) : null,
+      clutch: Number.isFinite(Number(p.clutchCount)) ? Number(p.clutchCount) : null,
+      tier: Number(p.competitiveTier) || null,
+      score: Number(p.statsScore) || null,
+      is_self: String(p.subject || '') === String(subject || '') ? 1 : 0,
+    }, index, { myTeam: selfTeam, total: players.length });
+    return { ...player, kast: null, rating, raw: p };
+  }).sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.kills || 0) - (a.kills || 0));
+}
 
 let mainWindow;
 let store;
-let activeQr = null;
+let activeWegameQr = null;
 let memoryCredential = null;
 const smokeErrors = [];
 const smokeMode = process.argv.includes('--smoke') || process.env.VALOSCOPE_SMOKE === '1';
 if (smokeMode) {
-  app.setPath('userData', path.join(app.getPath('temp'), 'valoscope-smoke-user-data'));
+  const smokeUserData = path.join(app.getPath('temp'), 'valoscope-smoke-user-data');
+  // 冒烟必须用全新档案，否则上一次残留的「降低动效」等偏好会让断言偶发失败。
+  try { fs.rmSync(smokeUserData, { recursive: true, force: true }); } catch { /* 首次运行没有目录 */ }
+  app.setPath('userData', smokeUserData);
   app.disableHardwareAcceleration();
 }
 
@@ -41,19 +148,43 @@ function migrateStoredMatches() {
     const fresh = normalizeMatch(match.raw);
     const keepTrue = (key, flag) => (match[flag] === false && match[key] !== null && match[key] !== undefined)
       ? match[key] : fresh[key];
+    // v1.24.0：旧版本把 WeGame performanceScore（表现评分真值）标成 ACS、把 rating 清空。
+    // 现在把旧 acs（若来自 WeGame 且等于 performanceScore）还原成 rating（表现评分真值），
+    // ACS 另按 damage/kills/assists 真值派生，两个数各归其位、不再同名。
+    const oldPerfScore = match.source === 'WeGame' && match.acs !== null && match.acs !== undefined
+      && Number.isFinite(Number(match.acs)) ? Number(match.acs) : null;
+    // 旧 WeGame 数据的 acs 就是 performanceScore；用保留的 raw 真值重新派生经典 ACS。
+    let derivedAcs = null;
+    if (oldPerfScore !== null) {
+      const view = match.raw?.detail || {};
+      const me = (view.players || []).find((p) => String(p.subject) === String(match.subject))
+        || view.playerGameView || {};
+      const dmg = Number(me.totalDamage);
+      const rounds = Number(me.statsRoundsPlayed) || (Number(match.roundsWon) || 0) + (Number(match.roundsLost) || 0);
+      if (Number.isFinite(dmg) && rounds > 0) {
+        const kill = Number(me.statsKills) || 0;
+        const assist = Number(me.statsAssists) || 0;
+        const multi = Number(me.tripleKillCount || 0) + 2 * Number(me.quadraKillCount || 0)
+          + 3 * Number(me.pentaKillCount || 0) + 4 * Number(me.sixKillCount || 0);
+        derivedAcs = (dmg + kill * 110 + assist * 25 + multi * 50) / rounds;
+      }
+    }
     const next = {
       ...match,
       ...fresh,
       id: match.id,
-      acs: keepTrue('acs', 'acsEstimated'),
+      acs: oldPerfScore !== null && derivedAcs !== null ? derivedAcs : keepTrue('acs', 'acsEstimated'),
       adr: keepTrue('adr', 'adrEstimated'),
-      kast: keepTrue('kast', 'kastEstimated'),
+      // WeGame 旧版把单场 kast 占位 0 当成真值写盘；0% 不是有效 KAST，迁移掉。
+      kast: match.source === 'WeGame' && match.kast === 0 ? null : keepTrue('kast', 'kastEstimated'),
       hs: keepTrue('hs', 'hsEstimated'),
-      rating: keepTrue('rating', 'ratingEstimated'),
-      acsEstimated: false, adrEstimated: false, kastEstimated: false, hsEstimated: false, ratingEstimated: false,
+      rating: (match.rating === null || match.rating === undefined) && oldPerfScore !== null
+        ? oldPerfScore : keepTrue('rating', 'ratingEstimated'),
+      acsEstimated: oldPerfScore !== null && derivedAcs !== null ? true : false,
+      adrEstimated: false, kastEstimated: false, hsEstimated: false, ratingEstimated: false,
       weapons: match.weapons || null,
     };
-    const changed = ['acs', 'adr', 'kast', 'hs', 'rating'].some((key) => match[key] !== next[key]);
+    const changed = ['acs', 'adr', 'kast', 'hs', 'rating', 'acsEstimated'].some((key) => match[key] !== next[key]);
     if (changed) migrated += 1;
     return next;
   });
@@ -122,7 +253,14 @@ async function runSmokeTest() {
         })()`);
         fs.writeFileSync(path.join(shotDir, filename), (await mainWindow.webContents.capturePage()).toPNG());
       }
-      await mainWindow.webContents.executeJavaScript(`document.querySelector('[data-page="overview"]')?.click()`);
+      // 浅色生涯页：确认 WeGame 赛幕卡片在浅色主题下同样清晰。
+      await mainWindow.webContents.executeJavaScript(`(async () => {
+        await window.valoscope.saveSettings({ theme: 'light' });
+        document.querySelector('[data-page="career"]')?.click();
+        await new Promise(r => setTimeout(r, 700));
+      })()`);
+      fs.writeFileSync(path.join(shotDir, 'readme-career-light.png'), (await mainWindow.webContents.capturePage()).toPNG());
+      await mainWindow.webContents.executeJavaScript(`(async () => { await window.valoscope.saveSettings({ theme: 'dark' }); document.querySelector('[data-page="overview"]')?.click(); })()`);
     }
     checks.brandAvatars = await mainWindow.webContents.executeJavaScript(`[...document.querySelectorAll('.mini-mark img,.brand-mark img,.login-orb img')].filter(i => i.complete && i.naturalWidth > 0).length`);
     // 标题栏不再重复放品牌小标和字样，侧边栏大标保留。
@@ -145,17 +283,57 @@ async function runSmokeTest() {
       const text = document.querySelector('#metricGrid')?.textContent || '';
       return text.includes('KPR') && text.includes('DPR');
     })()`);
-    // 战斗评分与表现评分同格、KPR/DPR 同格，爆头率（精准击败）回归。
+    // 八项照搬总览：前两张必须是 表现评分+ACS、KDA+KD 双值卡；表现评分是 WeGame 真值、ACS 是派生，均几百量级。
     checks.combatDualCards = await mainWindow.webContents.executeJavaScript(`(() => {
       const grid = document.querySelector('#metricGrid');
       const text = grid?.textContent || '';
-      return grid && grid.querySelectorAll('.metric-value.dual').length >= 2
-        && text.includes('表现评分') && text.includes('KPR') && text.includes('DPR') && text.includes('爆头率');
+      const cards = [...grid.querySelectorAll('.metric-card')];
+      const first = cards[0] || null;
+      const second = cards[1] || null;
+      const ratingText = first?.querySelector('.metric-value b')?.textContent || '';
+      const acsText = first?.querySelector('.metric-value .metric-secondary')?.textContent || '';
+      const ratingNum = Number((ratingText.match(/[0-9]+/) || [])[0]);
+      const acsNum = Number((acsText.match(/[0-9]+/) || [])[0]);
+      return {
+        dual: grid && grid.querySelectorAll('.metric-value.dual').length >= 3,
+        firstDual: Boolean(first && first.querySelectorAll('.metric-value.dual').length === 1 && first.textContent.includes('ACS') && first.textContent.includes('表现评分')),
+        secondDual: Boolean(second && second.querySelectorAll('.metric-value.dual').length === 1 && second.textContent.includes('KDA') && second.textContent.includes('KD')),
+        noCombatScore: !text.includes('战斗评分'),
+        hasAcs: text.includes('ACS'), hasRating: text.includes('表现评分'),
+        hasKda: text.includes('KDA'), hasKpr: text.includes('KPR'), hasDpr: text.includes('DPR'),
+        hasWin: text.includes('WIN RATE') || text.includes('胜率'), hasHs: text.includes('爆头率'),
+        ratingNum, acsNum,
+        ratingOk: Number.isFinite(ratingNum) && ratingNum > 100 && ratingNum < 600,
+        acsOk: Number.isFinite(acsNum) && acsNum > 100 && acsNum < 600,
+      };
+    })()`);
+    // 「全部模式」分析口径：竞技 + 普通 + 极速，不能再等于竞技自己。
+    checks.allModeScope = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const stateData = await window.valoscope.getState();
+      const competitive = window.ValoAnalytics.competitiveOnly(stateData.matches).length;
+      const text = document.querySelector('#metricGrid')?.textContent || '';
+      const match = text.match(/([0-9]+) 场有效统计/);
+      const shown = match ? Number(match[1]) : 0;
+      return { competitive, shown, ok: shown > competitive };
+    })()`);
+    // 旧的独立赛幕下拉已删；顶部与生涯页各一个 select，但共用同一 state（非重复功能）。
+    checks.uiConsolidation = await mainWindow.webContents.executeJavaScript(`(() => {
+      const grid = document.querySelector('.data-grid');
+      const rawColumns = grid ? getComputedStyle(grid).gridTemplateColumns : '';
+      const repeat = rawColumns.match(/repeat\\((\\d+)/);
+      const columns = repeat ? Number(repeat[1]) : rawColumns.split(' ').filter(Boolean).length;
+      return {
+        oneSeasonFilter: !document.querySelector('#wegameSeasonSelect') && Boolean(document.querySelector('#seasonFilter')) && Boolean(document.querySelector('#careerSeasonSelect')),
+        dataGridColumns: columns,
+        noDuplicateSettings: !document.querySelector('#settingRange') && !document.querySelector('#settingFontScale') && !document.querySelector('#settingCompact') && !document.querySelector('#settingSyncDays'),
+        reportLabel: document.querySelector('#page-data')?.textContent.includes('分析报告') === true,
+      };
     })()`);
     checks.mapCards = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('.map-preview').length`);
     checks.mapPreviewImages = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#mapPreview img').length`);
     checks.recentRows = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#recentMatchesTable tbody tr').length`);
     checks.seasonOptions = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#seasonFilter option').length`);
+    checks.seasonFilterShortLabels = await mainWindow.webContents.executeJavaScript(`[...document.querySelectorAll('#seasonFilter option')].filter(o => o.value !== 'all').every(o => o.textContent.startsWith('V'))`);
     checks.trendSwitch = await mainWindow.webContents.executeJavaScript(`(async () => { document.querySelector('[data-metric="rating"]').click(); await new Promise(r => setTimeout(r, 120)); const title = document.querySelector('#chartTitle').textContent; document.querySelector('[data-metric="acs"]').click(); await new Promise(r => setTimeout(r, 120)); return title.includes('表现评分') && document.querySelector('#chartTitle').textContent.includes('ACS'); })()`);
     await mainWindow.webContents.executeJavaScript(`document.querySelector('[data-page="maps"]').click()`);
     checks.mapAnalysisCards = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('.map-analysis-card').length`);
@@ -175,8 +353,66 @@ async function runSmokeTest() {
         });
       });
     })()`);
+    // wegame:syncBattles 在主进程里要做归一化；漏删导出会让扫码后同步整条链路失败。
+    checks.syncHelpersAvailable = [normalizeMatch, normalizeMatches, normalizePlayer, mergeMatches, mergeSyncedMatches].every((fn) => typeof fn === 'function');
+    checks.noMvalLogin = await mainWindow.webContents.executeJavaScript(`!document.querySelector('#loginModal') && !document.body.textContent.includes('掌上无畏契约') && !document.body.textContent.includes('扫码连接掌瓦')`);
+    // 地图分析是二级页：先点开一张地图，热力图只存在于二级页。
+    checks.mapDetail = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const card = document.querySelector('.map-analysis-card[data-map]');
+      if (!card) return { opened: false, rows: 0, blocks: 0, animated: false, closed: false };
+      card.click();
+      await new Promise(r => setTimeout(r, 360));
+      const view = document.querySelector('#mapDetailView');
+      const animated = getComputedStyle(view).animationName;
+      const rows = document.querySelectorAll('#mapDetailView .map-agent-table tbody tr').length;
+      const blocks = document.querySelectorAll('#mapDetailView .heatmap-block').length;
+      const title = document.querySelector('#mapDetailTitle')?.textContent || '';
+      return { opened: !view.hidden, name: title, rows, blocks, animated };
+    })()`);
+    checks.heatmapBlocks = checks.mapDetail.blocks;
+    checks.heatmapPainted = await mainWindow.webContents.executeJavaScript(`(() => {
+      const blocks = [...document.querySelectorAll('#mapDetailView .heatmap-block')];
+      if (!blocks.length) return false;
+      return blocks.some((block) => {
+        const canvas = block.querySelector('canvas');
+        if (!canvas) return false;
+        const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
+        return false;
+      });
+    })()`);
+    checks.heatmapHasMinimap = await mainWindow.webContents.executeJavaScript(`(async () => {
+      await new Promise(r => setTimeout(r, 200));
+      const images = [...document.querySelectorAll('#mapDetailView .heatmap-stage img')];
+      return images.length > 0 && images.every(i => i.complete && i.naturalWidth > 0);
+    })()`);
+    checks.heatmapOrientation = await mainWindow.webContents.executeJavaScript(`(() => {
+      const img = document.querySelector('#mapDetailView .heatmap-stage img');
+      if (!img) return { orient: null, transform: null };
+      return { orient: img.dataset.orient, transform: getComputedStyle(img).transform };
+    })()`);
+    checks.heatmapToggle = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const first = document.querySelector('#mapDetailView .heatmap-block');
+      if (!first) return false;
+      const name = first.dataset.map;
+      first.querySelector('[data-heat="death"]').click();
+      await new Promise(r => setTimeout(r, 150));
+      const block = [...document.querySelectorAll('#mapDetailView .heatmap-block')].find(b => b.dataset.map === name);
+      const active = block?.querySelector('[data-heat="death"]')?.classList.contains('active');
+      block?.querySelector('[data-heat="kill"]')?.click();
+      await new Promise(r => setTimeout(r, 150));
+      return Boolean(active);
+    })()`);
+    // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
+    fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
+    fs.writeFileSync(path.join(app.getPath('temp'), 'valoscope-smoke-output', 'smoke-map-detail.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    checks.mapDetailBack = await mainWindow.webContents.executeJavaScript(`(async () => {
+      document.querySelector('#mapDetailView [data-map-back]')?.click();
+      await new Promise(r => setTimeout(r, 320));
+      const view = document.querySelector('#mapDetailView');
+      return { hidden: view.hidden, gridVisible: !document.querySelector('#mapAnalysis').hidden };
+    })()`);
     checks.rankIcon = await mainWindow.webContents.executeJavaScript(`Boolean(document.querySelector('#rankEmblem img'))`);
-    checks.mapDetail = await mainWindow.webContents.executeJavaScript(`(async () => { document.querySelector('.map-analysis-card').click(); await new Promise(r => setTimeout(r, 120)); const rows = document.querySelectorAll('#mapDetailContent .map-agent-table tbody tr').length; const modal = !document.querySelector('#mapDetailModal').hidden; document.querySelector('#mapDetailModal').click(); return { rows, modal, closed: document.querySelector('#mapDetailModal').hidden }; })()`);
     checks.themeQuick = await mainWindow.webContents.executeJavaScript(`(async () => { await window.valoscope.saveSettings({ theme: 'dark' }); await new Promise(r => setTimeout(r, 180)); const dark = document.body.classList.contains('theme-dark'); document.querySelector('#themeQuickButton').click(); await new Promise(r => setTimeout(r, 220)); const light = document.body.classList.contains('theme-light'); document.querySelector('#themeQuickButton').click(); await new Promise(r => setTimeout(r, 220)); return dark && light && document.querySelector('#themeQuickLabel').textContent.includes('跟随系统'); })()`);
     // 浅色模式回归：CURRENT ACT 卡片、圆环中心、地图标题都不能再是深色底上的深色文字/深色块。
     checks.lightThemeFix = await mainWindow.webContents.executeJavaScript(`(async () => {
@@ -188,6 +424,8 @@ async function runSmokeTest() {
       const rankBg = getComputedStyle(document.querySelector('.rank-card')).backgroundImage;
       const donutHole = getComputedStyle(document.querySelector('#winDonut'), '::after').backgroundColor;
       const drawerTitle = document.querySelector('#drawerContent .drawer-hero-copy h2');
+      const mapCard = document.querySelector('.map-analysis-card[data-map]');
+      if (mapCard) { mapCard.click(); await new Promise(r => setTimeout(r, 380)); }
       const mapTitle = document.querySelector('#mapDetailTitle');
       const drawerColor = drawerTitle ? getComputedStyle(drawerTitle).color : null;
       const mapColor = mapTitle ? getComputedStyle(mapTitle).color : null;
@@ -199,19 +437,21 @@ async function runSmokeTest() {
       const previewName = preview?.querySelector('.map-preview-name');
       const previewNameColor = previewName ? getComputedStyle(previewName).color : null;
       window.__smokePrevTheme = before.settings?.theme || 'dark';
+      document.querySelector('#mapDetailView [data-map-back]')?.click();
+      await new Promise(r => setTimeout(r, 320));
       return {
         rankLight: rankBg.includes('255, 255, 255'),
         donutHole, drawerColor, mapColor, toastBg, toastColor,
         previewAfter, previewNameColor,
         ok: rankBg.includes('255, 255, 255') && donutHole === 'rgb(255, 255, 255)'
-          && drawerColor === 'rgb(255, 255, 255)' && mapColor === 'rgb(255, 255, 255)'
+          && drawerColor === 'rgb(255, 255, 255)' && mapColor === 'rgb(17, 24, 39)'
           && (!toast || (toastBg === 'rgb(255, 255, 255)' && toastColor === 'rgb(31, 41, 55)'))
           && (!preview || (previewAfter.includes('255, 255, 255') && previewNameColor === 'rgb(17, 24, 39)'))
       };
     })()`);
     checks.lightControls = await mainWindow.webContents.executeJavaScript(`(() => {
       const option = document.querySelector('#modeFilter option');
-      const toggle = document.querySelector('#settingCompact')?.nextElementSibling;
+      const toggle = document.querySelector('#modalSettingCompact')?.nextElementSibling;
       const optionBg = option ? getComputedStyle(option).backgroundColor : null;
       const toggleBg = toggle ? getComputedStyle(toggle).backgroundColor : null;
       return {
@@ -447,9 +687,75 @@ async function runSmokeTest() {
     })()`);
     checks.careerTrendSvg = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerTrends .season-trend-chart svg path').length`);
     checks.careerTrendPoints = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerTrends .season-trend-chart svg circle').length`);
+    checks.careerAxisShortLabels = await mainWindow.webContents.executeJavaScript(`[...document.querySelectorAll('#careerTrends .season-trend-chart svg text')].some(t => t.textContent.trim().startsWith('V'))`);
     checks.careerTrendSwitch = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerTrendSwitch button').length`);
     checks.careerTrendToggle = await mainWindow.webContents.executeJavaScript(`(async () => { const b = document.querySelector('#careerTrendSwitch button[data-metric="winRate"]'); if (!b) return false; b.click(); await new Promise(r => setTimeout(r, 100)); const on = b.classList.contains('active') && document.querySelectorAll('#careerTrends .season-trend-chart svg circle').length > 0; document.querySelector('#careerTrendSwitch button[data-metric="acs"]').click(); return on; })()`);
-    checks.careerRankHistory = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerRankHistory tbody tr').length`);
+    checks.careerRankHistory = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerRankHistory .rank-year-cell').length`);
+    await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('[data-close]').forEach(b => { const el = document.getElementById(b.dataset.close); if (el && !el.hidden) b.click(); })`);
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('#careerTrends')?.scrollIntoView({ block: 'start' })`);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const smokeShotDir = path.join(app.getPath('temp'), 'valoscope-smoke-output');
+    fs.mkdirSync(smokeShotDir, { recursive: true });
+    fs.writeFileSync(path.join(smokeShotDir, 'smoke-career-trends.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    // 生涯页：赛幕筛选已移入「全赛幕生涯」卡片，顶部筛选栏隐藏；顶部 CAREER PROFILE 卡已删除。
+    checks.wegameLinkage = await mainWindow.webContents.executeJavaScript(`(() => {
+      const select = document.querySelector('#careerSeasonSelect');
+      const topBarHidden = document.querySelector('#filterBar')?.hidden === true;
+      const heroRemoved = !document.querySelector('.career-hero') && !document.querySelector('#careerRank');
+      const cards = document.querySelectorAll('#wegameSeasons .wegame-season').length;
+      const rankText = Array.from(document.querySelectorAll('#careerRankHistory .rank-year-row')).map((el) => el.textContent || '').join('|');
+      const years = document.querySelectorAll('#careerRankHistory .rank-year-row').length;
+      const note = document.querySelector('#careerTotalNote')?.textContent || '';
+      return {
+        hasFilter: Boolean(select) && select.options.length >= 4,
+        topBarHidden, heroRemoved,
+        cards,
+        rankNamed: rankText.includes('神话') || rankText.includes('超凡') || rankText.includes('黑铁') || rankText.includes('黄金') || rankText.includes('铂金'),
+        rankText,
+        years,
+        totalNote: note,
+      };
+    })()`);
+    // WeGame 区块：逐幕卡片已按用户要求移除，保留连接按钮与一句同步状态；未授权显示未连接。
+    checks.wegameSection = await mainWindow.webContents.executeJavaScript(`(() => {
+      const panel = document.querySelector('#wegamePanel');
+      const cards = document.querySelectorAll('#wegameSeasons .wegame-season');
+      const note = document.querySelector('#wegameSeasons')?.textContent || '';
+      const badge = document.querySelector('#wegameBadge')?.textContent || '';
+      const connectVisible = !document.querySelector('#wegameConnectBtn')?.hidden;
+      return { ok: Boolean(panel) && cards.length === 0 && note.length > 0 && connectVisible && badge.includes('未连接'), cards: cards.length };
+    })()`);
+    checks.wegameModal = await mainWindow.webContents.executeJavaScript(`(async () => {
+      document.querySelector('#wegameConnectBtn').click();
+      await new Promise(r => setTimeout(r, 200));
+      const opened = !document.querySelector('#wegameLoginModal').hidden;
+      const tabs = document.querySelectorAll('[data-wegame-provider]');
+      const hasWechat = !!document.querySelector('[data-wegame-provider="wechat"]');
+      const hasQq = !!document.querySelector('[data-wegame-provider="qq"]');
+      const qqTab = document.querySelector('[data-wegame-provider="qq"]');
+      qqTab?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const qqActive = qqTab?.getAttribute('aria-selected') === 'true'
+        && document.querySelector('[data-wegame-provider="wechat"]')?.getAttribute('aria-selected') === 'false';
+      document.querySelector('#wegameCancelQrButton').click();
+      await new Promise(r => setTimeout(r, 150));
+      return { opened, closed: document.querySelector('#wegameLoginModal').hidden, tabs: tabs.length, hasWechat, hasQq, qqActive };
+    })()`);
+    if (process.argv.includes('--readme-shots')) {
+      await mainWindow.webContents.executeJavaScript(`(async () => {
+        document.querySelectorAll('.modal-backdrop:not([hidden]),.confirm-backdrop:not([hidden]),.drawer-backdrop:not([hidden])').forEach(el => el.hidden = true);
+        document.querySelector('[data-page="career"]')?.click();
+        await new Promise(r => setTimeout(r, 400));
+        document.querySelector('#wegameConnectBtn').click();
+        await new Promise(r => setTimeout(r, 120));
+        document.querySelector('[data-wegame-provider="qq"]')?.click();
+        await new Promise(r => setTimeout(r, 250));
+      })()`);
+      const dir = path.join(app.getPath('temp'), 'valoscope-smoke-output');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'login-wegame-qq.png'), (await mainWindow.webContents.capturePage()).toPNG());
+      await mainWindow.webContents.executeJavaScript(`document.querySelector('#wegameCancelQrButton')?.click()`);
+    }
     // 生涯档案 KAST 应显示真值（不再是写死的「—」）：读 KAST 指标卡的数值文本。
     checks.careerKast = await mainWindow.webContents.executeJavaScript(`(() => {
       const cards = [...document.querySelectorAll('#careerMetricGrid .metric-card')];
@@ -462,19 +768,43 @@ async function runSmokeTest() {
     checks.reportExport = await mainWindow.webContents.executeJavaScript(`(async () => {
       const reportState = await window.valoscope.getState();
       const reportAssets = await window.valoscope.getAssets();
-      const html = window.ValoReport.buildReport(reportState, reportAssets);
+      const html = window.ValoReport.buildReport(reportState, reportAssets, { days: 180 });
       const insights = (html.match(/insight-card/g) || []).length;
+      // 八项核心数据照搬总览：表现评分+ACS / KDA+KD / KPR·DPR / 首杀率 / 胜率 / ADR / KAST / 爆头率。
+      // 前两项必须都是双值卡；表现评分是 WeGame 真值、ACS 是派生，均几百量级；statsScore 不得冒充。
+      const acsTag = 'metric-label">表现评分 / ACS</div><div class="metric-value dual">';
+      const acsIdx = html.indexOf(acsTag);
+      const acsTail = acsIdx >= 0 ? html.slice(acsIdx + acsTag.length) : '';
+      const acsCard = acsTail.match(/^([0-9]+)/);
+      const ratingValue = acsCard ? Number(acsCard[1]) : null;
+      const ratingSane = Number.isFinite(ratingValue) && ratingValue > 100 && ratingValue < 600;
+      const kdaTag = 'metric-label">KDA / KD</div><div class="metric-value dual">';
+      const frontDual = acsIdx >= 0 && html.indexOf(kdaTag) >= 0;
+      const core8 = ['表现评分 / ACS', 'KDA / KD', 'KPR / DPR', '首杀率', 'WIN RATE', 'ADR', 'KAST', '爆头率']
+        .every((label) => html.indexOf('metric-label">' + label + '</div>') >= 0);
+      // 武器区按击杀数从高到低排，条长=击杀真值，标签带 KPR；不能把 GetWeapon 的 uuid 甩给用户；
+      // 报告只统计筛选时间范围内的竞技对局；RPI 已移除胜率权重。
+      const weaponStart = html.indexOf('武器击杀数（从高到低）');
+      const weaponEnd = html.indexOf('<div class="kicker">常用英雄胜率</div>');
+      const weaponSection = weaponStart >= 0 && weaponEnd > weaponStart ? html.slice(weaponStart, weaponEnd) : '';
+      const weaponValues = [...weaponSection.matchAll(/class="bar-value">([0-9]+)/g)].map((m) => Number(m[1]));
+      const weaponDesc = weaponValues.length >= 2 && weaponValues.every((v, i) => i === 0 || weaponValues[i - 1] >= v);
+      const weaponKills = weaponDesc && /KPR/.test(weaponSection) && !/[0-9A-F]{8}-[0-9A-F-]{20,}/i.test(weaponSection)
+        && weaponSection.includes('筛选时间范围内的竞技');
+      const rpiNoWin = !html.includes('胜率 12%') && html.includes('胜率是这些表现的结果');
       const structure = html.includes('一句话速览') && html.includes('攻守与首杀') && html.includes('跨赛幕成长曲线')
-        && html.includes('需提升地图') && html.includes('低效常用英雄') && html.includes('首杀率')
-        && html.includes('分析结语') && html.includes('--font-display') && html.includes('Noto Sans SC')
-        && html.includes('KPR / DPR') && html.includes('战斗评分 / 表现评分') && html.includes('同段位参考线') && html.includes('强项')
+        && html.includes('需提升地图') && html.includes('低效常选') && html.includes('首杀率')
+        && html.includes('VALOSCOPE RPI') && html.includes('--font-display') && html.includes('Noto Sans SC')
+        && html.includes('<th>DPR</th>') && core8 && frontDual && ratingSane && weaponKills && rpiNoWin && !html.includes('战斗评分 / 场')
+        && html.includes('地图胜率与攻守') && html.includes('武器击杀数（从高到低）') && html.includes('强项')
+        && !html.includes('还没有武器真值')
         && html.includes('ASSET://brand/avatar.png')
         && html.includes('class="cover-art" src="ASSET://agents/') && !html.includes('class="cover-art" src="ASSET://brand/')
         && (html.match(/[0-9]{1,2} 日/g) || []).length >= 2
         && insights >= 6 && html.includes('ASSET://') && html.includes('<svg') && !html.includes('最近对局');
       const pdf = await window.valoscope.exportReport({ html, format: 'pdf', defaultName: 'smoke' });
       const png = await window.valoscope.exportReport({ html, format: 'image', defaultName: 'smoke' });
-      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, pdfPath: pdf.filePath, pngPath: png.filePath };
+      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, core8, frontDual, ratingValue, ratingSane, weaponKills, rpiNoWin, pdfPath: pdf.filePath, pngPath: png.filePath };
     })()`);
     // 报告 PNG 应是高清长图：zoom=2 让高度翻倍、deviceScaleFactor 让宽度随 DPI 提升（实测 >= 1400）。
     try {
@@ -482,26 +812,196 @@ async function runSmokeTest() {
       checks.reportPngWidth = pngBuf.readUInt32BE(16);
       checks.reportPngHeight = pngBuf.readUInt32BE(20);
     } catch { checks.reportPngWidth = 0; checks.reportPngHeight = 0; }
+    const outputDir = smokeMode ? path.join(app.getPath('temp'), 'valoscope-smoke-output') : path.join(__dirname, 'dist');
+    fs.mkdirSync(outputDir, { recursive: true });
+    await mainWindow.webContents.executeJavaScript(`(() => {
+      document.querySelectorAll('.modal-backdrop:not([hidden]),.confirm-backdrop:not([hidden]),.drawer-backdrop:not([hidden])').forEach(el => { el.hidden = true; });
+      document.querySelector('[data-page="maps"]').click();
+    })()`);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    fs.writeFileSync(path.join(outputDir, 'smoke-final-maps.png'), (await mainWindow.webContents.capturePage()).toPNG());
     await mainWindow.webContents.executeJavaScript(`document.querySelector('[data-page="overview"]').click()`);
     // 等卡片入场动画结束再截图，避免预览里出现「空栏位」的假象。
     await new Promise((resolve) => setTimeout(resolve, 700));
-    const outputDir = smokeMode ? path.join(app.getPath('temp'), 'valoscope-smoke-output') : path.join(__dirname, 'dist');
-    fs.mkdirSync(outputDir, { recursive: true });
     const image = await mainWindow.webContents.capturePage();
     fs.writeFileSync(path.join(outputDir, 'smoke-overview.png'), image.toPNG());
-      checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
-      && checks.seasonOptions >= 2 && checks.trendSwitch === true
+    // 左下角头像：WeGame 玩家卡面是随包 file:// 图片，必须真的解码出来，不能只留首字母。
+    checks.sidebarAvatar = await mainWindow.webContents.executeJavaScript(`(() => {
+      const img = document.querySelector('#sidebarAvatar img');
+      return Boolean(img && img.complete && img.naturalWidth > 0 && img.src.includes('playercards'));
+    })()`);
+    // 点左侧「英雄分析」必须丢掉顶部单英雄筛选，回到完整英雄榜。
+    checks.agentNavReset = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const select = document.querySelector('#agentFilter');
+      const option = [...select.options].find((o) => o.value !== 'all');
+      if (!option) return { skipped: true, ok: true };
+      select.value = option.value;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 120));
+      const before = select.value;
+      document.querySelector('.nav-item[data-page="agents"]').click();
+      await new Promise((r) => setTimeout(r, 120));
+      const after = select.value;
+      document.querySelector('.nav-item[data-page="overview"]').click();
+      await new Promise((r) => setTimeout(r, 120));
+      return { before, after, ok: before !== 'all' && after === 'all' };
+    })()`);
+    // 票据过期：右下角 toast 直接带「重新扫码」按钮，点开就是 WeGame 授权弹窗；
+    // 设置页的「重新扫码授权」也必须露出，不需要先断开账号。
+    const normalState = store.getState();
+    send('app:dataChanged', {
+      ...normalState,
+      wegameCredential: { linked: true, expired: true, expiresAt: Date.now() - 1000 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('#wegameSyncBtn')?.click()`);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    fs.writeFileSync(path.join(outputDir, 'smoke-expired-toast.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    checks.expiredRelogin = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const btn = document.querySelector('#wegameConnectBtn');
+      const reconnectVisible = Boolean(btn && !btn.hidden && btn.textContent.includes('重新扫码'));
+      const action = [...document.querySelectorAll('.toast-action')].reverse().find(b => b.textContent.includes('重新扫码'));
+      const toastHasAction = Boolean(action);
+      action?.click();
+      await new Promise(r => setTimeout(r, 250));
+      const modal = document.querySelector('#wegameLoginModal');
+      const opened = Boolean(modal && !modal.hidden);
+      const title = document.querySelector('#wegameLoginTitle')?.textContent || '';
+      modal?.querySelector('[data-close]')?.click();
+      return { reconnectVisible, toastHasAction, opened, title };
+    })()`);
+    // 同步失败时 IPC 抛的是票据过期原文，提示必须自动补「重新扫码」按钮。
+    send('app:notice', { message: 'WeGame 登录已过期，请重新扫码授权后再同步。', type: 'warning' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    fs.writeFileSync(path.join(outputDir, 'smoke-sync-expired.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    checks.syncExpiredToast = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const action = [...document.querySelectorAll('.toast-action')].reverse().find(b => b.textContent.includes('重新扫码'));
+      const hasAction = Boolean(action);
+      action?.click();
+      await new Promise(r => setTimeout(r, 250));
+      const modal = document.querySelector('#wegameLoginModal');
+      const opened = Boolean(modal && !modal.hidden);
+      const title = document.querySelector('#wegameLoginTitle')?.textContent || '';
+      modal?.querySelector('[data-close]')?.click();
+      return { hasAction, opened, title };
+    })()`);
+    // 真实 IPC 错误路径：主进程在冒烟模式下抛「登录信息过期」，
+    // 渲染层必须清洗 Electron 的调用前缀、切换本地状态，并在进度条与右下角同时给出入口。
+    send('app:dataChanged', {
+      ...normalState,
+      wegameCredential: { linked: true, expired: false, expiresAt: Date.now() + 3600 * 1000 },
+    });
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('.nav-item[data-page="data"]')?.click()`);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('#dataWegameSync')?.click()`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    fs.writeFileSync(path.join(outputDir, 'smoke-sync-ipc-error.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    checks.syncIpcError = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const progress = document.querySelector('#wegameProgress');
+      const inline = progress?.querySelector('[data-progress-relogin]');
+      const toastAction = [...document.querySelectorAll('.toast-action')].reverse().find(b => b.textContent.includes('重新扫码'));
+      const dataConnect = document.querySelector('#dataWegameConnect');
+      const dataStatus = document.querySelector('#dataWegameStatus');
+      const reconnectVisible = Boolean(dataConnect && dataConnect.textContent.includes('重新扫码'));
+      const statusWarn = Boolean(dataStatus && dataStatus.classList.contains('warn'));
+      const message = dataStatus?.textContent || '';
+      // 用户在数据页实际会点这张卡片的主按钮，而不是生涯页的进度条按钮。
+      dataConnect?.click();
+      await new Promise(r => setTimeout(r, 250));
+      const modal = document.querySelector('#wegameLoginModal');
+      const opened = Boolean(modal && !modal.hidden);
+      const title = document.querySelector('#wegameLoginTitle')?.textContent || '';
+      modal?.querySelector('[data-close]')?.click();
+      return {
+        inlineButton: Boolean(inline),
+        toastAction: Boolean(toastAction),
+        reconnectVisible,
+        statusWarn,
+        cleanMessage: message.includes('登录信息过期') && !message.includes('Error invoking remote method'),
+        opened,
+        title,
+      };
+    })()`);
+    // 关于页：导航项、检查更新 / 免责声明 / 联系作者三栏、版本来自主进程、邮箱与 B 站链接。
+    checks.aboutPage = await mainWindow.webContents.executeJavaScript(`(async () => {
+      document.querySelector('.nav-item[data-page="about"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      const page = document.querySelector('#page-about');
+      const text = page?.textContent || '';
+      const nav = Boolean(document.querySelector('.nav-item[data-page="about"]'));
+      const cards = page?.querySelectorAll('.about-card').length || 0;
+      const version = document.querySelector('#aboutVersion')?.textContent || '';
+      const sidebar = document.querySelector('.version')?.textContent || '';
+      const email = document.querySelector('#authorEmail')?.getAttribute('href') || '';
+      const bili = document.querySelector('#authorBilibili')?.getAttribute('href') || '';
+      return {
+        nav, cards,
+        hasUpdate: text.includes('检查更新'), hasDisclaimer: text.includes('免责声明'), hasContact: text.includes('联系作者'),
+        versionOk: /^v[0-9]/.test(version) && sidebar.includes(version),
+        emailOk: email === 'mailto:peaprika@gmail.com', biliOk: bili.includes('space.bilibili.com/3546611561007917'),
+      };
+    })()`);
+    // 检查更新 IPC：真实调用一次，离线也只返回结构化结果，不抛错、不崩界面。
+    checks.updateFlow = await mainWindow.webContents.executeJavaScript(`(async () => {
+      document.querySelector('.nav-item[data-page="about"]')?.click();
+      const info = await window.valoscope.getInfo().catch(() => null);
+      const result = await window.valoscope.checkUpdate().catch((e) => ({ error: e.message }));
+      const button = document.querySelector('#checkUpdateButton');
+      button?.click();
+      // 轮询等按钮复位（网络请求耗时不定），最多 3 秒，避免固定 sleep 偶发误判。
+      let reset = false;
+      for (let i = 0; i < 30; i += 1) {
+        if (button?.disabled === false && button?.textContent === '检查更新') { reset = true; break; }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      const afterClick = document.querySelector('#updateResult')?.textContent || '';
+      return {
+        hasInfo: Boolean(info && /^[0-9]/.test(info.version) && info.releasesUrl.includes('github.com')),
+        structured: Boolean(result && typeof result.hasUpdate === 'boolean' && ('error' in result || 'latest' in result)),
+        buttonReset: reset,
+        uiResponded: afterClick.length > 0,
+      };
+    })()`);
+    // 软件内更新：桥接存在，且冒烟模式返回结构化 simulated，不会真的下载/安装。
+    checks.inAppUpdater = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const api = window.valoscope;
+      const hasApi = typeof api?.downloadUpdate === 'function' && typeof api?.onUpdateProgress === 'function';
+      const result = hasApi
+        ? await api.downloadUpdate({ downloadUrl: 'https://github.com/peapirka/VALOSCOPE/releases/download/v1.0.0/VALOSCOPE-Setup-1.0.0.exe', downloadName: 'VALOSCOPE-Setup-1.0.0.exe' }).catch((e) => ({ error: e.message }))
+        : null;
+      return { hasApi, simulated: result?.simulated === true };
+    })()`);
+    send('app:dataChanged', normalState);
+      checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
+      && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
+      && checks.syncHelpersAvailable === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
-      && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerRankHistory > 0
+      && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
+      && checks.wegameSection?.ok === true && checks.wegameLinkage?.hasFilter === true && checks.wegameLinkage?.topBarHidden === true && checks.wegameLinkage?.heroRemoved === true && checks.wegameLinkage?.rankNamed === true && checks.wegameLinkage?.years >= 1 && checks.wegameLinkage?.totalNote?.includes('全赛幕')
+      && checks.aboutPage?.nav === true && checks.aboutPage?.cards === 3 && checks.aboutPage?.hasUpdate === true && checks.aboutPage?.hasDisclaimer === true && checks.aboutPage?.hasContact === true && checks.aboutPage?.versionOk === true && checks.aboutPage?.emailOk === true && checks.aboutPage?.biliOk === true
+      && checks.updateFlow?.hasInfo === true && checks.updateFlow?.structured === true && checks.updateFlow?.buttonReset === true && checks.updateFlow?.uiResponded === true
+      && checks.inAppUpdater?.hasApi === true && checks.inAppUpdater?.simulated === true
+      && checks.wegameModal?.opened === true && checks.wegameModal?.closed === true
+      && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true
-      && checks.reportExport?.structure === true && checks.reportExport?.insights >= 4
+      && checks.reportExport?.structure === true && checks.reportExport?.weaponKills === true && checks.reportExport?.rpiNoWin === true && checks.reportExport?.insights >= 4
       && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 6000 && checks.careerKast !== null
-      && checks.rankIcon === true && checks.mapDetail?.modal === true && checks.mapDetail?.rows > 0 && checks.mapDetail?.closed === true
-      && checks.themeQuick === true && smokeErrors.length === 0;
+      && checks.rankIcon === true && checks.mapDetail?.opened === true && checks.mapDetail?.rows > 0 && checks.mapDetail?.animated === 'mapPageIn'
+      && checks.heatmapOrientation?.orient && checks.mapDetailBack?.hidden === true && checks.mapDetailBack?.gridVisible === true
+      && checks.themeQuick === true && checks.sidebarAvatar === true
+      && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true
+      && checks.expiredRelogin?.opened === true && checks.expiredRelogin?.title === '重新授权 WeGame'
+      && checks.syncExpiredToast?.hasAction === true && checks.syncExpiredToast?.opened === true
+      && checks.syncExpiredToast?.title === '重新授权 WeGame'
+      && checks.syncIpcError?.inlineButton === true && checks.syncIpcError?.toastAction === true
+      && checks.syncIpcError?.reconnectVisible === true && checks.syncIpcError?.statusWarn === true
+      && checks.syncIpcError?.cleanMessage === true
+      && checks.syncIpcError?.opened === true && checks.syncIpcError?.title === '重新授权 WeGame'
+      && smokeErrors.length === 0;
   } catch (error) {
     checks.passed = false;
     checks.failure = error.message;
@@ -543,8 +1043,8 @@ function createWindow() {
     if (smokeMode) setTimeout(runSmokeTest, 300);
   });
   mainWindow.on('closed', () => {
-    if (activeQr?.controller) activeQr.controller.abort();
-    activeQr = null;
+    if (activeWegameQr?.controller) activeWegameQr.controller.abort();
+    activeWegameQr = null;
     mainWindow = null;
   });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -566,8 +1066,12 @@ function getCredentialStatus() {
   return store.getCredentialStatus();
 }
 
+function getWegameCredential() {
+  return store.getWegameCredential();
+}
+
 function publicState() {
-  return { ...store.getState(), credential: getCredentialStatus(), themeDark: nativeTheme.shouldUseDarkColors };
+  return { ...store.getState(), credential: getCredentialStatus(), wegameCredential: wegame.credentialStatus(getWegameCredential()), themeDark: nativeTheme.shouldUseDarkColors };
 }
 
 function applyThemeSource(theme) {
@@ -575,91 +1079,33 @@ function applyThemeSource(theme) {
   send('app:themeChanged', { theme: nativeTheme.themeSource, dark: nativeTheme.shouldUseDarkColors });
 }
 
-// 列表同步只给 ACS/KDA；爆头率、ADR、评分必须逐局读记分板。
-// 默认在同步后自动补最近若干场，也可以从数据管理页手动补更多。
-async function enrichDetails({ limit = 20, silent = false } = {}) {
-  const credential = getCredential();
-  if (!credential) throw new Error('请先扫码连接掌上无畏契约账号。');
-  if (getCredentialStatus().expired) throw new Error('登录态已过期，请重新扫码连接。');
-  const role = await mval.getMainRole(credential);
-  const incomplete = store.data.matches.filter((match) => {
-    if (store.data.isDemo || !SCORED_MODES.has(match.mode)) return false;
-    return match.hs === null || match.adr === null || match.rating === null || match.acs === null;
-  });
-  // 竞技对局优先。之前的「最近 24 场」会被乱斗/极速挤满，
-  // 竞技那几场永远补不到，导致生涯 ADR 一会儿 179、一会儿 186。
-  const priority = { competitive: 0, unrated: 1, premier: 2, swiftplay: 3 };
-  const candidates = incomplete
-    .sort((a, b) => (priority[a.mode] ?? 9) - (priority[b.mode] ?? 9)
-      || (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0))
-    .slice(0, Math.max(1, Math.min(120, Number(limit) || 20)));
-  if (!candidates.length) return { enriched: 0, checked: 0 };
-  const results = await mval.enrichScoreboards(credential, store.data.profile, role, candidates, {
-    limit: candidates.length,
-    onProgress: (progress) => { if (!silent) send('data:enrichProgress', progress); },
-  });
-  const byId = new Map(results.filter((result) => !result.error).map((result) => [result.id, result]));
-  let enriched = 0;
-  const matches = store.data.matches.map((match) => {
-    const board = byId.get(match.id);
-    if (!board) return match;
-    enriched += 1;
-    return mergeScoreboardIntoMatch(match, board);
-  });
-  const state = store.saveState({ matches });
-  if (!silent) send('app:dataChanged', state);
-  return { enriched, checked: results.length, state };
-}
-
-// 补全「选手」tab 的攻守回合/KAST/武器真值。竞技优先，逐场两次请求。
-async function enrichRoundDetails({ limit = 20, silent = false, force = false } = {}) {
-  const credential = getCredential();
-  if (!credential) throw new Error('请先扫码连接掌上无畏契约账号。');
-  if (getCredentialStatus().expired) throw new Error('登录态已过期，请重新扫码连接。');
-  const role = await mval.getMainRole(credential);
-  const targets = store.data.matches.filter((match) => {
-    if (store.data.isDemo || match.mode !== 'competitive') return false;
-    if (force) return true;
-    return !match.roundLog && !match.sideStats;
-  }).sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0))
-    .slice(0, Math.max(1, Math.min(80, Number(limit) || 20)));
-  if (!targets.length) return { enriched: 0, checked: 0 };
-  const results = await mval.enrichRoundDetails(credential, role, targets, {
-    limit: targets.length,
-    onProgress: (progress) => { if (!silent) send('data:enrichProgress', progress); },
-  });
-  const byId = new Map(results.filter((r) => r.ok).map((r) => [r.id, r]));
-  let enriched = 0;
-  const matches = store.data.matches.map((match) => {
-    const detail = byId.get(match.id);
-    if (!detail) return match;
-    enriched += 1;
-    return mergeRoundDetailsIntoMatch(match, detail);
-  });
-  const headIcon = results.find((result) => result.ok && result.headIcon)?.headIcon || null;
-  // 头像来自掌瓦「选手」tab 的 head_icon；没有就用已有档案头像，绝不退回英雄头像。
-  const profile = store.data.profile ? { ...store.data.profile } : null;
-  if (profile && headIcon && profile.avatar !== headIcon) profile.avatar = headIcon;
-  const state = store.saveState({ matches, ...(profile ? { profile } : {}) });
-  if (!silent) send('app:dataChanged', state);
-  return { enriched, checked: results.length, state };
-}
-
 function registerIpc() {
   ipcMain.handle('app:getState', () => publicState());
   ipcMain.handle('app:getAssets', () => {
     const assetDir = path.join(__dirname, 'assets');
+    let masks = {};
+    try { masks = JSON.parse(fs.readFileSync(path.join(assetDir, 'minimap-masks.json'), 'utf8')); } catch { /* 无遮罩时仍可绘制 */ }
+    const maps = JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data.map((map) => ({
+      ...map,
+      minimapMask: masks[map.uuid] || null,
+    }));
     return {
-      maps: JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data,
+      maps,
       agents: JSON.parse(fs.readFileSync(path.join(assetDir, 'agents.json'), 'utf8')).data,
       ranks: JSON.parse(fs.readFileSync(path.join(assetDir, 'ranks.json'), 'utf8')).data,
+      // uuid -> 中文武器名：报告要把 GetWeapon 返回的 uuid 翻成人话。
+      weapons: WEAPON_NAMES,
     };
   });
   ipcMain.handle('app:loadDemo', () => {
     memoryCredential = null;
     const demo = createDemoData();
     // 冒烟数据刻意造一条超长对局编号，验证详情不会被截断。
-    if (smokeMode && demo.matches.length) demo.matches[0].id = `${demo.matches[0].id}-smoke-long-id-0123456789abcdef`;
+    // 必须挂在竞技场次上：总览默认只列竞技，挂在乱斗场次会找不到这一行。
+    if (smokeMode && demo.matches.length) {
+      const target = demo.matches.find((m) => m.mode === 'competitive') || demo.matches[0];
+      target.id = `${target.id}-smoke-long-id-0123456789abcdef`;
+    }
     // 示例数据同样经过归一化，确保赛幕、评分、估算标记等字段与真实同步一致。
     demo.matches = normalizeMatches(demo.matches);
     demo.rankHistory = [
@@ -681,11 +1127,30 @@ function registerIpc() {
     send('app:settingsChanged', { ...settings, themeDark: nativeTheme.shouldUseDarkColors });
     return { ...settings, themeDark: nativeTheme.shouldUseDarkColors };
   });
+  ipcMain.handle('app:checkUpdate', async () => checkForUpdate(APP_VERSION));
+  ipcMain.handle('app:downloadUpdate', async (_event, options = {}) => {
+    if (smokeMode) return { simulated: true };
+    const filePath = await downloadReleaseAsset(
+      options?.downloadUrl, options?.downloadName, (progress) => send('app:updateProgress', progress),
+    );
+    const failed = await shell.openPath(filePath);
+    if (failed) throw new Error(`安装包已下载，但无法打开：${failed}`);
+    setTimeout(() => app.quit(), 1500);
+    return { filePath, opened: true };
+  });
+  ipcMain.handle('app:openExternal', (_event, url) => {
+    if (typeof url === 'string' && /^https:\/\//i.test(url)) {
+      shell.openExternal(url);
+      return true;
+    }
+    return false;
+  });
+  ipcMain.handle('app:getInfo', () => ({ version: APP_VERSION, releasesUrl: RELEASES_URL }));
 
   ipcMain.handle('account:list', () => store.listAccounts());
   ipcMain.handle('account:switch', (_event, id) => {
-    if (activeQr?.controller) activeQr.controller.abort();
-    activeQr = null;
+    if (activeWegameQr?.controller) activeWegameQr.controller.abort();
+    activeWegameQr = null;
     memoryCredential = null;
     const state = store.switchAccount(id);
     applyThemeSource(store.settings?.theme);
@@ -695,8 +1160,8 @@ function registerIpc() {
     return state;
   });
   ipcMain.handle('account:delete', (_event, id, deleteData) => {
-    if (activeQr?.controller) activeQr.controller.abort();
-    activeQr = null;
+    if (activeWegameQr?.controller) activeWegameQr.controller.abort();
+    activeWegameQr = null;
     memoryCredential = null;
     const result = store.deleteAccount(id, Boolean(deleteData));
     applyThemeSource(store.settings?.theme);
@@ -706,158 +1171,251 @@ function registerIpc() {
     return result;
   });
 
-  ipcMain.handle('auth:startQr', async (_event, requestedProvider = 'wechat') => {
-    const provider = requestedProvider === 'qq' ? 'qq' : 'wechat';
-    if (activeQr?.controller) activeQr.controller.abort();
+  // ---- WeGame 授权：唯一登录方式，二维码与会话独立管理 ----
+  ipcMain.handle('wegame:startQr', async (_event, options = {}) => {
+    // 冒烟只验证弹窗与交互，不触发真实出码网络请求。
+    if (smokeMode) throw new Error('冒烟测试模式：不发起真实 WeGame 扫码。');
+    const provider = options?.provider === 'qq' ? 'qq' : 'wechat';
+    if (activeWegameQr?.controller) activeWegameQr.controller.abort();
     const controller = new AbortController();
-    const entry = { controller, provider };
-    activeQr = entry;
-    const isCurrent = () => activeQr === entry && !controller.signal.aborted;
-    let qr;
-    let qqSession;
-    if (provider === 'qq') {
-      qqSession = new QrSession(controller.signal);
-      qr = { image: await qqSession.create() };
-    } else {
-      qr = await mval.createWechatQr();
-    }
-    if (!isCurrent()) throw new Error('本次扫码已取消。');
-    send('auth:qrCreated', { image: qr.image, expiresIn: 180, provider });
-    const deadline = Date.now() + 175000;
+    const entry = { controller };
+    activeWegameQr = entry;
+    const isCurrent = () => activeWegameQr === entry && !controller.signal.aborted;
     try {
+      const created = provider === 'qq' ? await wegame.createQrQq() : await wegame.createQr();
+      const { image, session } = created;
+      if (!isCurrent()) return { cancelled: true };
+      send('wegame:qrCreated', { image, expiresIn: 180, provider });
+      let last = null;
+      const deadline = Date.now() + 175000;
       while (Date.now() < deadline) {
-        if (!isCurrent()) throw new Error('本次扫码已取消。');
+        if (!isCurrent()) return { cancelled: true };
         const result = provider === 'qq'
-          ? await qqSession.poll()
-          : await mval.pollWechat(qr.uuid, controller.signal);
-        if (!isCurrent()) throw new Error('本次扫码已取消。');
+          ? await wegame.pollQrQq(session, { signal: controller.signal })
+          : await wegame.pollQr(session, { last, signal: controller.signal });
+        if (!isCurrent()) return { cancelled: true };
+        last = result.last;
         if (result.status === 'scanned') {
-          send('auth:qrStatus', { status: 'scanned', message: '已扫码，请在手机上确认', provider });
+          send('wegame:qrStatus', { status: 'scanned', message: '已扫码，请在手机上确认' });
         } else if (result.status === 'confirmed') {
-          send('auth:qrStatus', { status: 'confirming', message: '正在读取账号信息…', provider });
+          send('wegame:qrStatus', { status: 'confirming', message: '正在读取 WeGame 登录票据…' });
           const credential = provider === 'qq'
-            ? await mval.loginByQQ(result)
-            : await mval.loginByWechat(result.code);
-          if (!isCurrent()) throw new Error('本次扫码已取消。');
-          // 新账号切到独立档案目录；旧账号的数据和登录态原样保留。
-          const accountId = mval.accountIdFromCredential(credential);
-          if (store.accountId !== accountId) {
-            memoryCredential = null;
-            store.switchAccount(accountId, { label: `${provider === 'qq' ? 'QQ' : '微信'}账号`, provider });
-            send('app:dataChanged', publicState());
-            applyThemeSource(store.settings?.theme);
-            send('app:settingsChanged', { ...store.settings, themeDark: nativeTheme.shouldUseDarkColors });
-          }
+            ? await wegame.exchangeTicketQq(session, result.redirect)
+            : await wegame.exchangeTicket(session, result.code);
+          if (!isCurrent()) return { cancelled: true };
           try {
-            store.setCredential(credential);
-            memoryCredential = null;
+            // 先认角色唯一标识 subject：换号时切到独立账号槽，旧账号数据原样留在旧槽，
+            // 免得新票据配上旧 subject 把两个人的战绩混在一起。昵称/头像变化不影响 subject。
+            let role = null;
+            try { role = await wegame.getRoleInfo(credential); } catch { /* 角色信息失败不阻塞登录 */ }
+            const nextSubject = String(role?.subject || '');
+            const previousSubject = String(store.data?.wegameSubject || '');
+            if (nextSubject && previousSubject && nextSubject !== previousSubject) {
+              send('app:dataChanged', store.switchAccount(nextSubject, { label: role?.name || 'WeGame 账号' }));
+            }
+            store.setWegameCredential(credential);
+            if (nextSubject) store.saveState({ wegameSubject: nextSubject });
           } catch {
-            memoryCredential = credential;
-            send('app:notice', { type: 'warning', message: '系统加密存储不可用，登录态仅保留在本次运行中。' });
+            throw new Error('系统加密存储不可用，无法保存 WeGame 登录态。');
           }
-          send('auth:qrStatus', { status: 'success', message: `${provider === 'qq' ? 'QQ' : '微信'}账号已连接`, provider });
-          activeQr = null;
-          return { credential: getCredentialStatus(), provider };
+          send('wegame:qrStatus', { status: 'success', message: 'WeGame 账号已连接' });
+          activeWegameQr = null;
+          const state = publicState();
+          send('app:dataChanged', state);
+          return state;
         }
-        await new Promise((resolve) => setTimeout(resolve, provider === 'qq' ? 1200 : 1800));
+        await new Promise((resolve) => setTimeout(resolve, 1500));
       }
       throw new Error('二维码已过期，请刷新后重新扫码。');
+    } catch (error) {
+      // 主动取消或切换扫码方式属于正常流程，不应弹成红色报错。
+      if (error?.name === 'WegameError' && error.message === '本次扫码已取消。') return { cancelled: true };
+      throw error;
     } finally {
-      if (activeQr === entry) activeQr = null;
+      if (activeWegameQr === entry) activeWegameQr = null;
     }
   });
 
-  ipcMain.handle('auth:cancelQr', () => {
-    if (activeQr?.controller) activeQr.controller.abort();
-    activeQr = null;
+  ipcMain.handle('wegame:cancelQr', () => {
+    if (activeWegameQr?.controller) activeWegameQr.controller.abort();
+    activeWegameQr = null;
     return true;
   });
 
-  ipcMain.handle('auth:logout', () => {
-    // 只清当前账号的登录态；本机战绩、档案、段位历史全部保留。
-    memoryCredential = null;
-    store.clearCredential();
+  ipcMain.handle('wegame:logout', () => {
+    // 只清 WeGame 票据；掌瓦登录态与本机战绩、赛幕汇总全部保留。
+    store.clearWegameCredential();
     const state = publicState();
     send('app:dataChanged', state);
     return state;
   });
 
-  ipcMain.handle('auth:sync', async (_event, options = {}) => {
-    const credential = getCredential();
-    if (!credential) throw new Error('请先扫码连接掌上无畏契约账号。');
-    if (getCredentialStatus().expired) throw new Error('登录态已过期，请重新扫码连接。');
-    const result = await mval.syncMatches(credential, {
-      // 3650 表示"全生涯"：按日期截止 + 分页上限双重约束，尽量把掌瓦可返回的历史都拉下来。
-      days: Math.min(3650, Math.max(7, Number(options.days) || store.settings?.syncDays || 180)),
-      pages: Math.min(60, Math.max(1, Number(options.pages) || store.settings?.syncPages || 12)),
-      onProgress: (progress) => send('auth:syncProgress', progress),
+  // 拉取全部赛幕汇总真值；票据过期时明确提示重新扫码，不静默降级。
+  ipcMain.handle('wegame:syncCareer', async (_event, options = {}) => {
+    // 冒烟专用：模拟服务端拒绝票据，走真实 IPC 错误路径，不触网、不写票据。
+    if (smokeMode) throw new wegame.WegameError('登录信息过期', true);
+    const credential = getWegameCredential();
+    if (!credential) throw new Error('请先扫码连接 WeGame 账号，才能读取全生涯赛幕数据。');
+    const accountKey = store.accountId;
+    const onCredentialUpdate = (next) => {
+      try { store.setWegameCredential(next); } catch { /* 续期票据保留在内存即可 */ }
+      // 服务端判失效时立刻把界面状态切成过期，数据页才会露出「重新扫码授权」。
+      if (next?.needsRelogin) send('app:dataChanged', publicState());
+    };
+    const result = await wegame.syncCareer(credential, {
+      subject: options.subject || store.data?.wegameSubject || undefined,
+      onCredentialUpdate,
+      accountKey,
+      onProgress: (progress) => send('wegame:syncProgress', progress),
     });
-    const incoming = normalizeMatches(result.matches);
-    const merged = mergeMatches(store.data.matches.filter((m) => !store.data.isDemo), incoming);
-    // 每次同步留档当前段位，形成生涯段位历史；同一赛幕同一段位不重复记录。
+    // 段位历史：按赛幕取每幕最高段位，与掌瓦同步留下的当前段位合并，同赛幕同段位不重复。
     const history = Array.isArray(store.data.rankHistory) ? store.data.rankHistory.slice() : [];
-    const season = seasonForStartedAt(result.fetchedAt, {});
-    const last = history.at(-1);
-    if (result.profile?.rank && (!last || last.rank !== result.profile.rank || last.season !== season)) {
-      history.push({ rank: result.profile.rank, rankTier: result.profile.rankTier ?? null, season, at: result.fetchedAt });
+    const known = new Set(history.map((item) => `${item.season || ''}:${item.rankTier ?? (item.rank || '')}`));
+    for (const season of result.seasons) {
+      if (!season.rankTierMax && !season.rankTier) continue;
+      const tier = season.rankTierMax ?? season.rankTier;
+      const key = `${season.sid}:${tier}`;
+      if (known.has(key)) continue;
+      known.add(key);
+      history.push({
+        rankTier: tier,
+        season: season.sid,
+        seasonName: season.name,
+        at: result.fetchedAt,
+        source: 'WeGame',
+      });
+    }
+    // WeGame 不返回段位文本，只给数字 tier；用 A.rankLabel 映射中文段位名。
+    const A = require('./core/analytics');
+    const profile = { ...(store.data.profile || {}) };
+    if (result.roleName) profile.gameName = result.roleName;
+    if (result.roleName?.includes('#')) {
+      const at = result.roleName.lastIndexOf('#');
+      profile.gameName = result.roleName.slice(0, at);
+      profile.tagLine = result.roleName.slice(at + 1);
+    }
+    if (result.roleLevel) profile.level = result.roleLevel;
+    // 游戏内头像 = 官方玩家卡面（role_info.card）；随包 / 本机缓存优先，离线也能显示。
+    if (result.roleCard) {
+      profile.card = result.roleCard;
+      try {
+        const avatar = await ensureCardImage(result.roleCard,
+          path.join(app.getPath('userData'), 'playercards'),
+          { bundledDir: path.join(__dirname, 'assets', 'playercards') });
+        if (avatar) profile.avatar = avatar;
+      } catch { /* 头像不是核心数据，下载失败保留旧头像 */ }
+    }
+    const latestTier = result.total?.rankTierMax || result.seasons?.[0]?.rankTierMax || result.seasons?.[0]?.rankTier;
+    if (latestTier) {
+      profile.rankTier = latestTier;
+      profile.rank = A.rankLabel ? A.rankLabel(latestTier) : `段位 ${latestTier}`;
     }
     const state = store.saveState({
-      profile: result.profile,
-      rankHistory: history.slice(-60),
-      matches: merged,
-      lastSyncedAt: result.fetchedAt,
-      syncWindowDays: result.syncedDays,
-      source: '掌上无畏契约',
-      isDemo: false,
+      profile,
+      careerSeasons: result.seasons,
+      careerTotal: result.total || null,
+      careerWeapons: result.weapons || [],
+      careerQueue: result.queueID || 'competitive',
+      careerFailures: result.failures,
+      careerSyncedAt: result.fetchedAt,
+      wegameSubject: result.subject,
+      rankHistory: history.slice(-80),
     });
-    // 落盘列表接口原始样本（脱敏），与记分板诊断一起用于核对掌瓦字段结构。
-    if (result.rawSample) {
-      try {
-        const diagDir = path.join(store.accountDir(), 'diagnostics');
-        fs.mkdirSync(diagDir, { recursive: true });
-        fs.writeFileSync(path.join(diagDir, 'match-list-sample.json'), JSON.stringify(scrubCredentials(result.rawSample), null, 2), 'utf8');
-      } catch (diagError) {
-        console.warn('列表诊断日志写入失败（不影响使用）:', diagError.message);
-      }
-    }
     send('app:dataChanged', state);
-    // 同步后自动补最近 24 场回合制对局的真实爆头率/ADR/评分；失败的不影响已同步战绩。
-    let enriched = 0;
-    try {
-      send('auth:syncProgress', { stage: 'details', fetched: incoming.length, done: 0, total: 24 });
-      const result = await enrichDetails({ limit: 24, silent: true });
-      enriched = result.enriched;
-    } catch (error) {
-      console.warn('自动补全记分板失败（不影响战绩列表）:', error.message);
-    }
-    // 再补最近竞技对局的攻守回合/KAST/武器真值（每场两次请求）。
-    try {
-      send('auth:syncProgress', { stage: 'rounds', fetched: incoming.length, done: 0, total: 12 });
-      await enrichRoundDetails({ limit: 12, silent: true });
-    } catch (error) {
-      console.warn('自动补全攻守回合失败（不影响战绩列表）:', error.message);
-    }
-    const finalState = store.getState();
-    send('app:dataChanged', finalState);
-    return { ...finalState, fetched: incoming.length, enriched };
+    return state;
   });
 
-  ipcMain.handle('data:enrichDetails', async (_event, options = {}) => {
-    const result = await enrichDetails({ limit: options.limit || 60 });
-    return { enriched: result.enriched, checked: result.checked, state: store.getState() };
-  });
-
-  ipcMain.handle('data:enrichRounds', async (_event, options = {}) => {
-    const result = await enrichRoundDetails({ limit: options.limit || 40, force: !!options.force });
-    return { enriched: result.enriched, checked: result.checked, state: store.getState() };
+  // 只用 WeGame 一个码同步对局明细：拉竞技列表 + 逐回合 + 十人记分板，
+  // 归一化成与掌瓦一致的 match 结构后与本地历史合并，让全部页面无需掌瓦登录态即可使用。
+  ipcMain.handle('wegame:syncBattles', async (_event, options = {}) => {
+    const credential = getWegameCredential();
+    if (!credential) throw new Error('请先扫码连接 WeGame 账号，才能读取对局明细。');
+    if (wegame.credentialStatus(credential).expired) throw new Error('WeGame 登录已过期，请重新扫码授权后再同步。');
+    const accountKey = store.accountId;
+    const onCredentialUpdate = (next) => {
+      try { store.setWegameCredential(next); } catch { /* 续期票据保留在内存即可 */ }
+      // 服务端判失效时立刻把界面状态切成过期，数据页才会露出「重新扫码授权」。
+      if (next?.needsRelogin) send('app:dataChanged', publicState());
+    };
+    const assetDir = path.join(__dirname, 'assets');
+    let localAssets = {};
+    try {
+      localAssets = {
+        agents: JSON.parse(fs.readFileSync(path.join(assetDir, 'agents.json'), 'utf8')).data || [],
+        maps: JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data || [],
+      };
+    } catch { /* 素材缺失时仅用 WeGame 资料，中文名可能退化为未知 */ }
+    const result = await wegame.syncBattles(credential, {
+      subject: options.subject || store.data?.wegameSubject || undefined,
+      roundDetailLimit: 10,
+      localAssets,
+      onCredentialUpdate,
+      accountKey,
+      onProgress: (progress) => send('wegame:syncProgress', progress),
+    });
+    const matches = result.matches.map((raw) => {
+      const match = normalizeMatch(raw);
+      const detail = result.details.find((item) => item.id === match.id && item.ok);
+      const battleDetail = result.battleDetails?.find((item) => item.id === match.id)?.detail;
+      const scoreboard = battleDetail?.players?.length
+        ? normalizeWegameScoreboard(battleDetail.players, match, result.subject) : [];
+      const killEvents = Array.isArray(detail?.events) ? detail.events : [];
+      // 武器兜底：GetWeapon 的生涯武器另存在 careerWeapons；这里从逐回合击杀事件
+      // 按本人 weaponId 聚合每场武器击杀，报告与记分板的武器区才不会空。
+      const eventRounds = new Set(killEvents.map((event) => event.roundNum).filter((n) => Number.isFinite(Number(n)))).size;
+      const eventWeapons = weaponsFromEvents(killEvents, result.subject, WEAPON_NAMES, eventRounds || null);
+      return {
+        ...match,
+        source: 'WeGame',
+        // 逐回合攻守真值：roundLog 用 WeGame 的 roundNum/isAttack/isRoundWon。
+        roundLog: Array.isArray(detail?.roundLog) && detail.roundLog.length ? detail.roundLog : null,
+        // 十人记分板来自 GetBattleDetail 真值；击杀坐标来自逐回合事件。
+        scoreboard,
+        killEvents,
+        weapons: Array.isArray(match.weapons) && match.weapons.length ? match.weapons : eventWeapons,
+        // 热力图按 subject 区分「我击杀 / 我被击杀」，不靠昵称猜测。
+        subject: result.subject || null,
+      };
+    }).sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0));
+    // 重复同步是「增量补齐」而不是「近 60 天覆盖全部」：
+    // 同一个 subject 的老对局保留，命中同 id 的用本次真值覆盖；换号时旧 subject 不并入。
+    const existing = store.data.isDemo ? [] : (store.data.matches || []);
+    const merged = mergeSyncedMatches(existing, matches, result.subject, store.data?.wegameSubject || '');
+    const state = store.saveState({
+      matches: merged,
+      source: 'WeGame',
+      isDemo: false,
+      lastSyncedAt: result.fetchedAt,
+      wegameSubject: result.subject,
+      matchSource: 'WeGame',
+    });
+    send('app:dataChanged', state);
+    return {
+      ...state,
+      synced: matches.length,
+      enriched: matches.filter((m) => m.roundLog).length,
+      preserved: merged.length - matches.length,
+    };
   });
 
   ipcMain.handle('match:rounds', async (_event, matchId) => {
+    const match = store.data.matches.find((item) => item.id === matchId);
+    if (!match) throw new Error('找不到这场对局的记录。');
+    // WeGame 单码：逐回合与十人记分板已在同步时本地留存，无需掌瓦登录态。
+    if (match.source === 'WeGame' && Array.isArray(match.roundLog)) {
+      return {
+        matchId, rounds: match.roundLog,
+        attack: null, defense: null,
+        kast: match.kast ?? null,
+        weapons: match.weapons || [],
+        killEvents: match.killEvents || [],
+        players: match.scoreboard || [],
+        fetchedAt: Date.now(), local: true,
+      };
+    }
     const credential = getCredential();
     if (!credential) throw new Error('请先扫码连接账号，才能读取单局攻守回合数据。');
     if (getCredentialStatus().expired) throw new Error('登录态已过期，请重新扫码连接。');
-    const match = store.data.matches.find((item) => item.id === matchId);
-    if (!match) throw new Error('找不到这场对局的记录。');
     const role = await mval.getMainRole(credential);
     const [rounds, overview] = await Promise.all([
       mval.fetchPlayerRounds(credential, match, role),
@@ -883,11 +1441,19 @@ function registerIpc() {
   });
 
   ipcMain.handle('match:scoreboard', async (_event, matchId) => {
+    const match = store.data.matches.find((item) => item.id === matchId);
+    if (!match) throw new Error('找不到这场对局的记录。');
+    // WeGame 单码：十人记分板已在同步时本地留存；单场 KAST/爆头率 WeGame 没有真值，明确提示。
+    if (match.source === 'WeGame' && Array.isArray(match.scoreboard)) {
+      return {
+        matchId, players: match.scoreboard, match, weapons: match.weapons || [],
+        killEvents: match.killEvents || [], local: true, fetchedAt: Date.now(),
+        message: 'WeGame 提供十人击杀/助攻/经济与击杀坐标；单场 KAST、每武器爆头率 WeGame 不提供，显示「—」不估算。',
+      };
+    }
     const credential = getCredential();
     if (!credential) throw new Error('请先扫码连接账号，才能读取单局完整记分板。');
     if (getCredentialStatus().expired) throw new Error('登录态已过期，请重新扫码连接。');
-    const match = store.data.matches.find((item) => item.id === matchId);
-    if (!match) throw new Error('找不到这场对局的记录。');
     const board = await mval.getMatchScoreboard(credential, match, store.data.profile);
     const players = board.players || [];
     // 落盘脱敏诊断：掌瓦私有接口字段从未公开且会变，保留一份原始结构便于精确核对。
@@ -1051,19 +1617,6 @@ app.whenReady().then(() => {
   }));
   registerIpc();
   createWindow();
-  // 后台静默补最近 24 场的真值；失败或登录态过期都不影响正常启动。
-  if (!smokeMode) {
-    setTimeout(async () => {
-      try {
-        const status = getCredentialStatus();
-        if (status.linked && !status.expired && store.data.matches.length) {
-          await enrichDetails({ limit: 24, silent: true });
-          await enrichRoundDetails({ limit: 12, silent: true });
-          send('app:dataChanged', store.getState());
-        }
-      } catch { /* 静默补全不该打断使用 */ }
-    }, 2500);
-  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
