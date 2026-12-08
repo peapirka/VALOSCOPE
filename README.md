@@ -4,7 +4,7 @@
 
 `VALOSCOPE 无畏档案` 是一个面向国服玩家的 Windows 桌面工具。它通过 WeGame 网页扫码读取你自己的战绩，把对局数据整理成总览、地图、英雄、赛幕与逐回合视角，并导出带分析结论的 PDF / 图片报告。
 
-> **版本**：v1.26.0 · **平台**：Windows x64 · **技术栈**：Electron 45 + 原生 HTML / CSS / JavaScript
+> **版本**：v1.26.1 · **平台**：Windows x64 · **技术栈**：Electron 45 + 原生 HTML / CSS / JavaScript
 > **数据存放**：全部在本机，没有任何自建服务器
 >
 > **预编译安装包**：[Releases 页面](https://github.com/peapirka/VALOSCOPE/releases/latest) · **源码**：本仓库 · [更新日志](CHANGELOG.md)
@@ -154,7 +154,7 @@
 - 软件没有自建服务器，不上传你的战绩到任何第三方。
 - 诊断样本落盘前会脱敏，移除 token、cookie、openid 等字段。
 - 演示数据全部为「示例玩家#DEMO」，不含真实 Riot ID。
-- **分享软件时可以发 `VALOSCOPE-Setup-1.26.0.exe` 安装包，或者发全新的 `win-unpacked` 免安装目录。**
+- **分享软件时可以发 `VALOSCOPE-Setup-1.26.1.exe` 安装包，或者发全新的 `win-unpacked` 免安装目录。**
   - 战绩、设置和登录态只在 `%APPDATA%\VALOSCOPE 无畏档案\`，不在软件目录里；但不要发整个 `dist`、诊断 JSON 或导出的报告。
   - 接收方是全新空档案，需要自己扫码登录。
 
@@ -164,7 +164,7 @@
 
 ### 直接运行（推荐）
 
-1. 到 [Releases 页面](https://github.com/peapirka/VALOSCOPE/releases/latest) 下载 `VALOSCOPE-Setup-1.26.0.exe`（Releases 目前仍停在 v1.9.8，v1.26.0 请先使用本地构建产物）。
+1. 到 [Releases 页面](https://github.com/peapirka/VALOSCOPE/releases/latest) 下载 `VALOSCOPE-Setup-1.26.1.exe`；若 Releases 尚未同步到本版本，请先使用本地 `dist/v1.26.1/` 构建产物。
 2. 双击运行（便携版，无需安装）；或下载 `win-unpacked` 目录直接双击其中 exe。
 3. 在登录弹窗选择微信或 QQ 扫码连接 WeGame。
 4. 登录成功后点「同步战绩」，等待全赛幕与竞技对局拉取完成。
@@ -218,10 +218,10 @@ valorant-tracker/
 ```bash
 npm test        # 68 项单元测试
 npm run smoke   # Electron 冒烟测试（含界面、热力图与报告生成）
-npm run build   # 构建 Windows x64 便携版，输出到 dist/v1.26.0/
+npm run build   # 构建 Windows x64 便携版，输出到 dist/v1.26.1/
 ```
 
-构建产物为 `dist/v1.26.0/VALOSCOPE-Setup-1.26.0.exe`，免安装目录为 `dist/v1.26.0/win-unpacked/`。
+构建产物为 `dist/v1.26.1/VALOSCOPE-Setup-1.26.1.exe`，免安装目录为 `dist/v1.26.1/win-unpacked/`。
 
 在部分环境里，外层 shell 会设置 `ELECTRON_RUN_AS_NODE=1`，导致 Electron 无法以应用模式启动。运行前需要清除该变量：
 
@@ -276,7 +276,7 @@ A：不可以，也不支持。软件只能读取你本人扫码授权后的账�
 
 ## 更新日志
 
-完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。当前版本 v1.26.0（2026-12-08）：关于页 B 站主页更正；WeGame 重复同步改为合并历史战绩、换号自动隔离；检查到新版本后可在软件内下载官方安装包并打开安装程序；生涯档案删去顶部段位卡、赛幕筛选移入全赛幕生涯卡片；关于页提供 GitHub 检查更新、免责声明与作者联系方式（B 站主页、peaprika@gmail.com）。
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。当前版本 v1.26.1（2026-12-08）：关于页 B 站主页更正；WeGame 重复同步改为合并历史战绩、换号自动隔离；检查到新版本后可在软件内下载官方安装包并打开安装程序；生涯档案删去顶部段位卡、赛幕筛选移入全赛幕生涯卡片；关于页提供 GitHub 检查更新、免责声明与作者联系方式（B 站主页、peaprika@gmail.com）。
 
 ---
 

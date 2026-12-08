@@ -72,6 +72,53 @@ test('repeat sync keeps older matches of the same account', () => {
   assert.equal(merged[1].id, 'old');
 });
 
+function syncedWegameMatch(overrides = {}) {
+  const baseRaw = {
+    id: 'abc', startedAt: '2026-11-07 15:11:03', map: '亚海悬城', agent: '捷风', outcome: 'win',
+    kills: 20, deaths: 10, assists: 5, acs: 250, acsEstimated: true, rating: 480,
+    kast: null, adr: 160, hs: 30, roundsWon: 13, roundsLost: 7, source: 'WeGame', mode: 'competitive',
+    raw: { apEventId: 'abc', dtEventTime: '2026-11-07 15:11:03' }, detail: { players: [] },
+  };
+  return {
+    ...A.normalizeMatch(baseRaw), source: 'WeGame',
+    roundLog: [{ round_num: 1, is_attack: 1, is_win: 1 }],
+    scoreboard: [{ name: '我' }], killEvents: [{ roundNum: 1 }],
+    weapons: [{ name: '狂徒' }], subject: 'SUBJ123', ...overrides,
+  };
+}
+
+test('startup migration keeps synced local truth fields (roundLog/scoreboard/killEvents/subject/weapons)', () => {
+  const match = syncedWegameMatch();
+  const { matches } = A.migrateStoredMatches([match]);
+  const out = matches[0];
+  assert.equal(out.roundLog.length, 1);
+  assert.equal(out.scoreboard.length, 1);
+  assert.equal(out.killEvents.length, 1);
+  assert.equal(out.weapons.length, 1);
+  assert.equal(out.subject, 'SUBJ123');
+});
+
+test('startup migration does not rewrite current-version scores', () => {
+  const match = syncedWegameMatch();
+  const { matches } = A.migrateStoredMatches([match]);
+  assert.equal(matches[0].rating, 480);
+  assert.equal(matches[0].acs, 250);
+  assert.equal(matches[0].acsEstimated, true);
+});
+
+test('startup migration still converts legacy performanceScore-in-acs data', () => {
+  const legacyRaw = {
+    id: 'old', startedAt: '2026-09-01 10:00:00', kills: 20, deaths: 10, assists: 5,
+    roundsWon: 13, roundsLost: 7, source: 'WeGame', mode: 'competitive',
+    raw: {}, detail: { players: [{ subject: 'SUBJ123', totalDamage: 3000, statsKills: 20, statsAssists: 5, statsRoundsPlayed: 20 }] },
+  };
+  const legacy = { ...A.normalizeMatch(legacyRaw), acs: 480, acsEstimated: false, rating: null, subject: 'SUBJ123', source: 'WeGame' };
+  const { matches } = A.migrateStoredMatches([legacy]);
+  assert.equal(matches[0].rating, 480);
+  assert.ok(Math.abs(matches[0].acs - 266.25) < 0.01);
+  assert.equal(matches[0].acsEstimated, true);
+});
+
 test('switching account does not mix previous subject matches', () => {
   const old = { id: 'old', startedAt: '2026-10-01T12:00:00Z', subject: 'subject-a', kills: 10 };
   const fresh = { id: 'new', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-b', kills: 20 };

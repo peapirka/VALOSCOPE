@@ -338,6 +338,78 @@ function mergeSyncedMatches(existing = [], incoming = [], subject = '', previous
   return mergeMatches(kept, Array.isArray(incoming) ? incoming : []);
 }
 
+// 启动时对已落盘对局做一次性迁移。两条铁律：
+// 1) 本地真值字段（roundLog/scoreboard/killEvents/subject/weapons）绝不能被 raw 派生的
+//    null 覆盖——这些字段是同步时附加在 match 顶层的，raw（battleToRawMatch 的输出）里没有，
+//    旧实现用 {...match, ...normalizeMatch(match.raw)} 会把它们抹成 null 并写回磁盘，
+//    导致重启后对战详情、攻守胜率、热力图全部消失，必须重新同步才恢复。
+// 2) 评分迁移只针对 v1.24 之前的旧数据（旧 ACS 字段里装的是几百量级的 performanceScore、
+//    rating 为空）。当前版本同步的数据 acsEstimated=true 且 rating 有真值，一律原样保留，
+//    否则反复启动会把表现评分按旧公式来回改写。
+function migrateStoredMatches(matches, { source = 'WeGame' } = {}) {
+  if (!Array.isArray(matches)) return { matches, migrated: 0 };
+  const LOCAL_TRUTH = ['roundLog', 'scoreboard', 'killEvents', 'subject', 'weapons'];
+  let migrated = 0;
+  const next = matches.map((match) => {
+    if (!match || typeof match !== 'object' || !match.raw) return match;
+    const fresh = normalizeMatch(match.raw);
+    const keepTrue = (key, flag) => (match[flag] === false && match[key] !== null && match[key] !== undefined)
+      ? match[key] : fresh[key];
+    // 旧数据判定：WeGame 来源 + 旧 ACS 是有限数值 + 未标记为派生 + rating 缺失。
+    // 只有这种「旧 performanceScore 被写进 acs」的数据才需要反向迁移。
+    const isLegacyScore = match.source === source
+      && match.acsEstimated !== true
+      && (match.rating === null || match.rating === undefined)
+      && Number.isFinite(Number(match.acs)) && Number(match.acs) > 0;
+    let acs = keepTrue('acs', 'acsEstimated');
+    let rating = keepTrue('rating', 'ratingEstimated');
+    // 非旧数据必须保留原派生标记，不能重置成 false——否则报告会把派生 ACS 误标成真值。
+    let acsEstimated = match.acsEstimated === true;
+    if (isLegacyScore) {
+      const oldPerf = Number(match.acs);
+      const view = match.raw?.detail || {};
+      const me = (view.players || []).find((p) => String(p.subject) === String(match.subject))
+        || view.playerGameView || {};
+      const dmg = Number(me.totalDamage);
+      const rounds = Number(me.statsRoundsPlayed) || (Number(match.roundsWon) || 0) + (Number(match.roundsLost) || 0);
+      let derivedAcs = null;
+      if (Number.isFinite(dmg) && rounds > 0) {
+        const kill = Number(me.statsKills) || 0;
+        const assist = Number(me.statsAssists) || 0;
+        const multi = Number(me.tripleKillCount || 0) + 2 * Number(me.quadraKillCount || 0)
+          + 3 * Number(me.pentaKillCount || 0) + 4 * Number(me.sixKillCount || 0);
+        derivedAcs = (dmg + kill * 110 + assist * 25 + multi * 50) / rounds;
+      }
+      if (derivedAcs !== null) { acs = derivedAcs; acsEstimated = true; }
+      rating = oldPerf;
+    }
+    const result = {
+      ...match,
+      ...fresh,
+      id: match.id,
+      acs,
+      adr: keepTrue('adr', 'adrEstimated'),
+      // WeGame 旧版把 0 占位当真值写盘；0% 不是有效 KAST。
+      kast: match.source === source && match.kast === 0 ? null : keepTrue('kast', 'kastEstimated'),
+      hs: keepTrue('hs', 'hsEstimated'),
+      rating,
+      acsEstimated,
+      adrEstimated: false, kastEstimated: false, hsEstimated: false, ratingEstimated: false,
+    };
+    // 本地真值以已落盘数据为准；只有落盘缺失时才回退到 fresh 里的值。
+    for (const key of LOCAL_TRUTH) {
+      if (match[key] !== null && match[key] !== undefined) result[key] = match[key];
+      else result[key] = fresh[key] ?? null;
+    }
+    // 任何字段变化都要计入，避免迁移结果写回后仍有字段被悄悄改写。
+    const changed = ['acs', 'adr', 'kast', 'hs', 'rating', 'acsEstimated', ...LOCAL_TRUTH]
+      .some((key) => match[key] !== result[key]);
+    if (changed) migrated += 1;
+    return result;
+  });
+  return { matches: next, migrated };
+}
+
 function kd(matches) {
   const kills = matches.reduce((s, m) => s + m.kills, 0);
   const deaths = matches.reduce((s, m) => s + m.deaths, 0);
@@ -1187,7 +1259,7 @@ function weaponsFromEvents(events, subject, weaponNames = {}, rounds = null) {
 }
 
 const analytics = {
-  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer,
+  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, migrateStoredMatches,
   summarize, breakdown, breakdownBy, mapAgentBreakdown,
   filterMatches, timeline, kd, kda, winRate, formatDate, relativeDate,
   competitiveOnly, sampleCounts, sideWinRates, sideSplit, firstKillSummary, weaponSummary, weaponsFromEvents,

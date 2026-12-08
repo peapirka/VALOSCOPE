@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme } =
 const path = require('node:path');
 const fs = require('node:fs');
 const { AppStore } = require('./core/store');
-const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, weaponsFromEvents } = require('./core/analytics');
+const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, weaponsFromEvents, migrateStoredMatches: migrateMatchesCore } = require('./core/analytics');
 const { createDemoData } = require('./core/demo');
 const mval = require('./core/mval');
 const wegame = require('./core/wegame');
@@ -138,56 +138,11 @@ function scrubCredentials(value, depth = 0) {
   return out;
 }
 
-// 1.4.2 数据迁移：旧版本把 ADR/KAST/评分/死斗总分当 ACS 估算并写进了本地文件。
-// 用保留的 raw 重新归一化，只保留已经由记分板确认的真值，避免升级后仍显示错数。
+// 启动迁移逻辑在 core/analytics.js 的 migrateStoredMatches 纯函数里，
+// 单测可直接覆盖；这里只负责取 store 数据、落盘与返回迁移数量。
 function migrateStoredMatches() {
   if (!Array.isArray(store?.data?.matches) || store.data.isDemo) return 0;
-  let migrated = 0;
-  const matches = store.data.matches.map((match) => {
-    if (!match?.raw) return match;
-    const fresh = normalizeMatch(match.raw);
-    const keepTrue = (key, flag) => (match[flag] === false && match[key] !== null && match[key] !== undefined)
-      ? match[key] : fresh[key];
-    // v1.24.0：旧版本把 WeGame performanceScore（表现评分真值）标成 ACS、把 rating 清空。
-    // 现在把旧 acs（若来自 WeGame 且等于 performanceScore）还原成 rating（表现评分真值），
-    // ACS 另按 damage/kills/assists 真值派生，两个数各归其位、不再同名。
-    const oldPerfScore = match.source === 'WeGame' && match.acs !== null && match.acs !== undefined
-      && Number.isFinite(Number(match.acs)) ? Number(match.acs) : null;
-    // 旧 WeGame 数据的 acs 就是 performanceScore；用保留的 raw 真值重新派生经典 ACS。
-    let derivedAcs = null;
-    if (oldPerfScore !== null) {
-      const view = match.raw?.detail || {};
-      const me = (view.players || []).find((p) => String(p.subject) === String(match.subject))
-        || view.playerGameView || {};
-      const dmg = Number(me.totalDamage);
-      const rounds = Number(me.statsRoundsPlayed) || (Number(match.roundsWon) || 0) + (Number(match.roundsLost) || 0);
-      if (Number.isFinite(dmg) && rounds > 0) {
-        const kill = Number(me.statsKills) || 0;
-        const assist = Number(me.statsAssists) || 0;
-        const multi = Number(me.tripleKillCount || 0) + 2 * Number(me.quadraKillCount || 0)
-          + 3 * Number(me.pentaKillCount || 0) + 4 * Number(me.sixKillCount || 0);
-        derivedAcs = (dmg + kill * 110 + assist * 25 + multi * 50) / rounds;
-      }
-    }
-    const next = {
-      ...match,
-      ...fresh,
-      id: match.id,
-      acs: oldPerfScore !== null && derivedAcs !== null ? derivedAcs : keepTrue('acs', 'acsEstimated'),
-      adr: keepTrue('adr', 'adrEstimated'),
-      // WeGame 旧版把单场 kast 占位 0 当成真值写盘；0% 不是有效 KAST，迁移掉。
-      kast: match.source === 'WeGame' && match.kast === 0 ? null : keepTrue('kast', 'kastEstimated'),
-      hs: keepTrue('hs', 'hsEstimated'),
-      rating: (match.rating === null || match.rating === undefined) && oldPerfScore !== null
-        ? oldPerfScore : keepTrue('rating', 'ratingEstimated'),
-      acsEstimated: oldPerfScore !== null && derivedAcs !== null ? true : false,
-      adrEstimated: false, kastEstimated: false, hsEstimated: false, ratingEstimated: false,
-      weapons: match.weapons || null,
-    };
-    const changed = ['acs', 'adr', 'kast', 'hs', 'rating', 'acsEstimated'].some((key) => match[key] !== next[key]);
-    if (changed) migrated += 1;
-    return next;
-  });
+  const { matches, migrated } = migrateMatchesCore(store.data.matches);
   if (migrated) store.saveState({ matches });
   return migrated;
 }
@@ -354,7 +309,26 @@ async function runSmokeTest() {
       });
     })()`);
     // wegame:syncBattles 在主进程里要做归一化；漏删导出会让扫码后同步整条链路失败。
-    checks.syncHelpersAvailable = [normalizeMatch, normalizeMatches, normalizePlayer, mergeMatches, mergeSyncedMatches].every((fn) => typeof fn === 'function');
+    checks.syncHelpersAvailable = [normalizeMatch, normalizeMatches, normalizePlayer, mergeMatches, mergeSyncedMatches, migrateMatchesCore].every((fn) => typeof fn === 'function');
+    // 回归：同步落盘的真值字段必须能扛住启动迁移，否则重启后详情/攻守胜率/热力图全空。
+    checks.migrationKeepsLocalTruth = (() => {
+      const baseRaw = {
+        id: 'smoke-migrate', startedAt: '2026-11-07 15:11:03', map: '亚海悬城', agent: '捷风', outcome: 'win',
+        kills: 20, deaths: 10, assists: 5, acs: 250, acsEstimated: true, rating: 480,
+        kast: null, adr: 160, hs: 30, roundsWon: 13, roundsLost: 7, source: 'WeGame', mode: 'competitive',
+        raw: { apEventId: 'smoke-migrate', dtEventTime: '2026-11-07 15:11:03' }, detail: { players: [] },
+      };
+      const synced = {
+        ...normalizeMatch(baseRaw), source: 'WeGame',
+        roundLog: [{ round_num: 1, is_attack: 1, is_win: 1 }],
+        scoreboard: [{ name: '我' }], killEvents: [{ roundNum: 1 }],
+        weapons: [{ name: '狂徒' }], subject: 'SMOKE-SUBJECT',
+      };
+      const out = migrateMatchesCore([synced]).matches[0];
+      return out.roundLog?.length === 1 && out.scoreboard?.length === 1
+        && out.killEvents?.length === 1 && out.weapons?.length === 1
+        && out.subject === 'SMOKE-SUBJECT' && out.rating === 480 && out.acs === 250;
+    })();
     checks.noMvalLogin = await mainWindow.webContents.executeJavaScript(`!document.querySelector('#loginModal') && !document.body.textContent.includes('掌上无畏契约') && !document.body.textContent.includes('扫码连接掌瓦')`);
     // 地图分析是二级页：先点开一张地图，热力图只存在于二级页。
     checks.mapDetail = await mainWindow.webContents.executeJavaScript(`(async () => {
@@ -977,7 +951,7 @@ async function runSmokeTest() {
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
-      && checks.syncHelpersAvailable === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle === true
+      && checks.syncHelpersAvailable === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
