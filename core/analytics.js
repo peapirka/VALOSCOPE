@@ -220,7 +220,21 @@ function normalizeMode(raw) {
   return { mode, modeLabel: MODE_LABELS[mode] || raw.game_mode || rawMode };
 }
 
-function normalizeMatch(raw, index = 0) {
+// WeGame 单场详情里每个玩家都带官方「经济评分」economyScore。竞技/普通/闪击等回合制模式
+// 是 0-100 量级（竞技实测 42-101），团队乱斗按击杀经济计分（600-5904），量纲完全不同，
+// 因此只认回合制模式；死斗不提供经济数据，一律 null，不跨口径混用。
+function economyFromRaw(raw, subjectHint = '') {
+  const players = raw?.detail?.players;
+  if (!Array.isArray(players) || !players.length) return null;
+  const subject = String(subjectHint || raw?.subject || '');
+  // 认不出本人就留空：十人列表里第一人常是队友，拿错人算出来的经济分会整段失真。
+  const me = subject ? players.find((p) => String(p.subject) === subject) : null;
+  if (!me) return null;
+  const value = Number(me.economyScore);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function normalizeMatch(raw, index = 0, subjectHint = '') {
   const [kdaKills, kdaDeaths, kdaAssists] = parseKda(raw.kda);
   const kills = firstNumber(raw, ['kills', 'kill', 'k'], kdaKills);
   const deaths = firstNumber(raw, ['deaths', 'death', 'd'], kdaDeaths);
@@ -278,6 +292,13 @@ function normalizeMatch(raw, index = 0) {
     plants: firstNumber(raw, ['plants', 'plant', 'plantsGame']),
     defuses: firstNumber(raw, ['defuses', 'defuse', 'defusesGame']),
     clutch: firstNumber(raw, ['clutch', 'clutchWins'], null),
+    // 官方经济评分：只在回合制模式有效，乱斗/死斗量纲不同或不提供，留空。
+    // 显式字段优先（同步时已写入），否则从单场详情的本人 economyScore 派生。
+    economyScore: SCORED_MODES.has(mode)
+      ? (Number.isFinite(Number(raw.economyScore)) && Number(raw.economyScore) > 0
+        ? Number(raw.economyScore)
+        : economyFromRaw(raw, subjectHint || raw.subject))
+      : null,
     tier: firstNumber(raw, ['tier', 'competitive_tier'], null),
     tierName: firstString(raw, ['tier_name', 'rankName'], null),
     score: firstNumber(raw, ['score', 'totalScore']),
@@ -306,7 +327,7 @@ function normalizeMatches(input) {
   else if (Array.isArray(input?.battle_list)) list = input.battle_list;
   else if (Array.isArray(input?.data?.battle_list)) list = input.data.battle_list;
   else if (Array.isArray(input?.data?.list)) list = input.data.list;
-  return list.filter((m) => m && typeof m === 'object').map(normalizeMatch);
+  return list.filter((m) => m && typeof m === 'object').map((m, i) => normalizeMatch(m, i, m.subject));
 }
 
 function mergeMatches(existing = [], incoming = []) {
@@ -314,7 +335,13 @@ function mergeMatches(existing = [], incoming = []) {
   for (const match of [...existing, ...incoming]) {
     const current = map.get(match.id);
     if (!current) map.set(match.id, match);
-    else map.set(match.id, { ...current, ...match, raw: match.raw || current.raw });
+    else map.set(match.id, {
+      ...current,
+      ...match,
+      raw: match.raw || current.raw,
+      // 经济评分来自单场详情，个别旧场次详情缺失时不要把已有真值覆盖成 null。
+      economyScore: match.economyScore ?? current.economyScore,
+    });
   }
   return [...map.values()].sort((a, b) => {
     const ta = Date.parse(a.startedAt) || 0;
@@ -348,11 +375,11 @@ function mergeSyncedMatches(existing = [], incoming = [], subject = '', previous
 //    否则反复启动会把表现评分按旧公式来回改写。
 function migrateStoredMatches(matches, { source = 'WeGame' } = {}) {
   if (!Array.isArray(matches)) return { matches, migrated: 0 };
-  const LOCAL_TRUTH = ['roundLog', 'scoreboard', 'killEvents', 'subject', 'weapons'];
+  const LOCAL_TRUTH = ['roundLog', 'scoreboard', 'killEvents', 'subject', 'weapons', 'economyScore'];
   let migrated = 0;
   const next = matches.map((match) => {
     if (!match || typeof match !== 'object' || !match.raw) return match;
-    const fresh = normalizeMatch(match.raw);
+    const fresh = normalizeMatch(match.raw, 0, match.subject);
     const keepTrue = (key, flag) => (match[flag] === false && match[key] !== null && match[key] !== undefined)
       ? match[key] : fresh[key];
     // 旧数据判定：WeGame 来源 + 旧 ACS 是有限数值 + 未标记为派生 + rating 缺失。
@@ -402,7 +429,7 @@ function migrateStoredMatches(matches, { source = 'WeGame' } = {}) {
       else result[key] = fresh[key] ?? null;
     }
     // 任何字段变化都要计入，避免迁移结果写回后仍有字段被悄悄改写。
-    const changed = ['acs', 'adr', 'kast', 'hs', 'rating', 'acsEstimated', ...LOCAL_TRUTH]
+    const changed = ['acs', 'adr', 'kast', 'hs', 'rating', 'acsEstimated', 'economyScore', ...LOCAL_TRUTH]
       .some((key) => match[key] !== result[key]);
     if (changed) migrated += 1;
     return result;
@@ -611,6 +638,126 @@ function sideWinRates(matches) {
     defenseWinRate: defenseRounds ? defenseWins / defenseRounds * 100 : null,
     attackRounds, defenseRounds, attackWins, defenseWins, samples,
   };
+}
+
+// 经济评分分档：WeGame 回合制对局给的 economyScore 是 0-100 量级官方分。
+// 分档线按本地实测校准（竞技 10 场：42-101，中位 78，均值约 77），不是拍脑袋的通用阈值。
+const ECONOMY_BANDS = [
+  { min: 85, key: 'excellent', label: '经济管理优秀', note: '买枪与存钱节奏稳定，经济很少成为输局原因' },
+  { min: 72, key: 'good', label: '经济管理良好', note: '整体节奏合格，个别连败局存在连续强起的倾向' },
+  { min: 60, key: 'fair', label: '经济管理一般', note: '经济局处理忽保守忽激进，缺少固定的存钱／强起规则' },
+  { min: -Infinity, key: 'weak', label: '经济管理偏弱', note: '输局常从买枪阶段开始，先定规则再谈枪法' },
+];
+
+// 只看回合制模式且有真值的场次；乱斗类的 economyScore 量纲不同，绝不混进均值。
+function economyProfile(matches) {
+  const rows = (matches || []).filter((m) => SCORED_MODES.has(String(m.mode))
+    && Number.isFinite(Number(m.economyScore)) && Number(m.economyScore) > 0);
+  if (!rows.length) {
+    return { samples: 0, mean: null, band: null, label: null, note: 'WeGame 未返回可用的经济评分', min: null, max: null };
+  }
+  const values = rows.map((m) => Number(m.economyScore));
+  const mean = values.reduce((sum, v) => sum + v, 0) / values.length;
+  const band = ECONOMY_BANDS.find((b) => mean >= b.min) || ECONOMY_BANDS[ECONOMY_BANDS.length - 1];
+  return {
+    samples: rows.length,
+    mean,
+    band: band.key,
+    label: band.label,
+    note: band.note,
+    min: Math.min(...values),
+    max: Math.max(...values),
+  };
+}
+
+// 分项建议：英雄 / 地图 / 攻守 / 经济。规则固定写成纯函数，每段都成句、带过渡词，
+// 报告层用 performanceSummary 直接拼成一段连贯结语，不再切成四块卡片。
+function performanceAdvice({ agents = [], maps = [], sides = {}, economy = null, overallWinRate = null } = {}) {
+  const rowsOf = (list) => (Array.isArray(list) ? list.filter((r) => r && Number.isFinite(Number(r.count))) : []);
+  const pctText = (v) => (Number.isFinite(Number(v)) ? `${Math.round(Number(v))}%` : '—');
+  const items = [];
+
+  const agentRows = rowsOf(agents);
+  const agentMulti = agentRows.filter((r) => r.count >= 2 && Number.isFinite(Number(r.winRate)));
+  if (agentMulti.length) {
+    const main = agentMulti.slice().sort((a, b) => b.count - a.count || Number(b.winRate) - Number(a.winRate))[0];
+    const best = agentMulti.slice().sort((a, b) => Number(b.winRate) - Number(a.winRate) || Number(b.acs || 0) - Number(a.acs || 0))[0];
+    const weak = overallWinRate === null || overallWinRate === undefined ? null
+      : agentMulti.filter((r) => Number(r.winRate) < Number(overallWinRate) - 8)
+        .sort((a, b) => Number(a.winRate) - Number(b.winRate))[0];
+    const acsPart = Number(main.acs) > 0 ? `，ACS ${Math.round(Number(main.acs))}` : '';
+    const gain = best && best.name !== main.name ? Number(best.winRate) - Number(main.winRate) : 0;
+    let text = `英雄方面，你主玩${main.name}（${main.count} 场，胜率 ${pctText(main.winRate)}${acsPart}），`;
+    if (gain >= 8) text += `${best.name}也有 ${best.count} 场，胜率 ${pctText(best.winRate)}，比你主玩的高 ${Math.round(gain)} 个百分点，关键局可以先拿`;
+    else text += '它也是你胜率最高的常用英雄，继续当主选';
+    if (weak && Number.isFinite(Number(overallWinRate))) {
+      text += `；但${weak.name} ${weak.count} 场只有 ${pctText(weak.winRate)}，比总体低 ${Math.round(Number(overallWinRate) - Number(weak.winRate))} 个百分点，关键局少用。`;
+    } else {
+      text += '。';
+    }
+    items.push({ key: 'agent', title: '英雄', text });
+  } else if (agentRows.length) {
+    items.push({ key: 'agent', title: '英雄', text: `英雄方面，${agentRows.length} 个英雄各打一场，样本太散，暂时锁不了主玩，先把 2–3 个英雄的默认站位和道具顺序固定下来，再谈胜率。` });
+  }
+
+  const mapRows = rowsOf(maps).filter((r) => r.count >= 2 && Number.isFinite(Number(r.winRate)));
+  if (mapRows.length) {
+    const best = mapRows.slice().sort((a, b) => Number(b.winRate) - Number(a.winRate))[0];
+    const weak = mapRows.slice().sort((a, b) => Number(a.winRate) - Number(b.winRate))[0];
+    const clauses = [];
+    if (best && (!weak || best.name !== weak.name)) {
+      clauses.push(`${best.name}是你最稳的图（${best.count} 场 ${pctText(best.winRate)}），可以主动要这张`);
+    }
+    if (weak) {
+      const s = weak.sides || {};
+      const atk = Number(s.attackWinRate);
+      const def = Number(s.defenseWinRate);
+      let clause = `${weak.name}最需要修（${weak.count} 场 ${pctText(weak.winRate)}）`;
+      if (!Number.isFinite(atk) && !Number.isFinite(def)) {
+        clause += '，这张图的逐回合数据还没到，先补一次同步，再按攻守分边找漏点';
+      } else {
+        const fixes = [];
+        if (Number.isFinite(def) && def < 45) fixes.push('防守端先守点后推，别开局前压丢信息');
+        if (Number.isFinite(atk) && atk < 45) fixes.push('进攻端先拿默认人数，第一波没信息不开团');
+        clause += fixes.length
+          ? `，${fixes.join('；')}`
+          : '，攻守看着均衡却赢不下来，问题多半在关键回合的残局站位和下包后的防守姿势';
+      }
+      if (weak.count < 3) clause += '（这张图样本只有 ' + weak.count + ' 场，先当参考）';
+      clauses.push(clause);
+    }
+    items.push({ key: 'map', title: '地图', text: `地图方面，${clauses.join('；')}。` });
+  }
+
+  const atk = Number(sides?.attackWinRate);
+  const def = Number(sides?.defenseWinRate);
+  if (Number.isFinite(atk) && Number.isFinite(def) && Number(sides?.samples) > 0) {
+    let text = `攻守方面，进攻 ${pctText(atk)}、防守 ${pctText(def)}（${sides.samples} 场逐回合真值），`;
+    if (Math.abs(atk - def) < 8) text += '两边差不多，不用刻意倾斜，重点放在首回合和残局。';
+    else if (atk < def) text += `进攻弱 ${Math.round(def - atk)} 个百分点，先固定一套默认拉扯，用道具换信息，别把把硬进点。`;
+    else text += `防守弱 ${Math.round(atk - def)} 个百分点，少做无信息前压，改打守点加补位，把人数优势留到 20 秒后。`;
+    if (Number(sides.samples) < 3) text += `（只有 ${sides.samples} 场逐回合数据，先当参考。）`;
+    items.push({ key: 'side', title: '攻守', text });
+  } else {
+    items.push({ key: 'side', title: '攻守', text: '攻守方面，逐回合数据还没覆盖到这批对局，这一项暂时给不出结论，重新同步一次 WeGame 就能补上。' });
+  }
+
+  if (economy && Number(economy.samples) > 0 && Number.isFinite(Number(economy.mean))) {
+    let text = `经济方面，官方经济评分 ${Math.round(economy.mean)}（${Math.round(economy.min)}–${Math.round(economy.max)}，${economy.samples} 场），${economy.label || '档位待定'}，`;
+    if (economy.band === 'weak' || economy.band === 'fair') text += '连败两局先存钱，别为保分连续强起，半场首回合按满配打。';
+    else if (economy.band === 'good') text += '保持现有节奏，eco 局别单人抢点送枪。';
+    else text += '经济是强项，把强起节奏压在对手的连败局上扩大优势。';
+    items.push({ key: 'economy', title: '经济', text });
+  } else {
+    items.push({ key: 'economy', title: '经济', text: '经济方面，WeGame 这批对局没回传经济评分（死斗和乱斗不计），暂时只能从买枪节奏间接判断。' });
+  }
+
+  return items;
+}
+
+// 结语：把四段成句建议拼成一段连贯的话，读起来像有人在讲你的近况，而不是四张报表格子。
+function performanceSummary(options) {
+  return performanceAdvice(options).map((item) => item.text).join('');
 }
 
 // 汇总每武器表现：击杀、伤害、爆头率（爆头率按击杀数加权更接近真实）。
@@ -1258,16 +1405,393 @@ function weaponsFromEvents(events, subject, weaponNames = {}, rounds = null) {
     .sort((a, b) => b.kills - a.kills);
 }
 
+// ===== 位置适配评级模型 =====
+// 旧模型让四个位置共用一套绝对阈值（ACS 210 / KAST 70% 等）和固定五项权重，
+// 结果哨卫、控场被系统性低估：它们的价值在生存与回合转化，不在首杀。
+// 新模型按主位置分别校准：每个位置有自己的基准表（mid = 该位置中位水平 = 60 分，
+// top = 该位置顶尖水平 = 100 分）和维度权重。总分 = 位置表现分 × 0.88 + 稳定性 × 0.12。
+// KAST 走统一分段曲线（75→60、85→75、92→88、97→95、100→100），不再有「满分也拿不满」的天花板。
+const POSITION_WEIGHTS = {
+  决斗: { output: 0.35, contact: 0.25, participation: 0.15, survival: 0.15, conversion: 0.10 },
+  先锋: { output: 0.25, contact: 0.20, participation: 0.30, survival: 0.15, conversion: 0.10 },
+  控场: { output: 0.20, contact: 0.10, participation: 0.15, survival: 0.25, conversion: 0.30 },
+  哨卫: { output: 0.15, contact: 0.10, participation: 0.20, survival: 0.25, conversion: 0.30 },
+};
+
+// mid/top 是该位置「中位玩家」与「该位置顶尖」的数值锚点，[mid, top]。
+// 反向指标（DPR、首死率）top < mid，映射公式自带方向。
+const POSITION_BENCH = {
+  决斗: {
+    acs: [215, 335], adr: [145, 228], kpr: [0.72, 1.12], dpr: [0.72, 0.50], trade: [0.30, 0.55],
+    fkRate: [17, 30], fkDiff: [0, 3], firstDeath: [0.18, 0.08], contactWin: [0.50, 0.66], conversion: [0.50, 0.64],
+  },
+  先锋: {
+    acs: [190, 300], adr: [132, 212], kpr: [0.64, 1.02], dpr: [0.68, 0.48], trade: [0.32, 0.58],
+    fkRate: [13, 24], fkDiff: [-0.3, 1.8], firstDeath: [0.16, 0.07], contactWin: [0.50, 0.64], conversion: [0.50, 0.62],
+  },
+  控场: {
+    acs: [168, 268], adr: [118, 192], kpr: [0.57, 0.94], dpr: [0.64, 0.46], trade: [0.32, 0.56],
+    fkRate: [9, 18], fkDiff: [-0.5, 1.2], firstDeath: [0.15, 0.06], contactWin: [0.49, 0.62], conversion: [0.50, 0.64],
+  },
+  哨卫: {
+    acs: [162, 258], adr: [115, 186], kpr: [0.55, 0.92], dpr: [0.62, 0.44], trade: [0.34, 0.58],
+    fkRate: [8, 17], fkDiff: [-0.5, 1.0], firstDeath: [0.14, 0.06], contactWin: [0.49, 0.61], conversion: [0.50, 0.65],
+  },
+};
+
+// 主位置无法判定时退到四位置均值，避免把数据硬套进某个位置。
+const GENERIC_WEIGHTS = { output: 0.2375, contact: 0.1625, participation: 0.20, survival: 0.1875, conversion: 0.2125 };
+const GENERIC_BENCH = {
+  acs: [184, 291], adr: [128, 204], kpr: [0.62, 1.0], dpr: [0.67, 0.47], trade: [0.32, 0.57],
+  fkRate: [12, 22], fkDiff: [-0.3, 1.8], firstDeath: [0.16, 0.07], contactWin: [0.50, 0.63], conversion: [0.50, 0.64],
+};
+
+const KAST_CURVE = [[0, 0], [75, 60], [85, 75], [92, 88], [97, 95], [100, 100]];
+const CONTACT_SUB = {
+  决斗: { fkRate: 0.50, fkDiff: 0.30, contactWin: 0.20 },
+  先锋: { contactWin: 0.35, fkDiff: 0.30, firstDeath: 0.35 },
+  控场: { contactWin: 0.30, firstDeath: 0.40, fkDiff: 0.30 },
+  哨卫: { firstDeath: 0.45, contactWin: 0.30, fkDiff: 0.25 },
+};
+const PARTICIPATION_SUB = {
+  决斗: { kast: 0.65, trade: 0.35 },
+  先锋: { kast: 0.55, trade: 0.45 },
+  控场: { kast: 0.70, trade: 0.30 },
+  哨卫: { kast: 0.70, trade: 0.30 },
+};
+const POSITION_CORE = {
+  决斗: { key: 'fkRate', label: '首杀率', unit: '%' },
+  先锋: { key: 'trade', label: 'Trade%', unit: '%' },
+  控场: { key: 'conversion', label: '攻防回合转化', unit: '%' },
+  哨卫: { key: 'dpr', label: '每回合死亡', unit: '' },
+};
+
+const clamp100 = (v) => Math.min(100, Math.max(0, v));
+
+// 线性分段映射：mid 对应 60 分，top 对应 100 分；反向指标传 top < mid 即可。
+function benchPoint(value, mid, top) {
+  if (!Number.isFinite(value) || !Number.isFinite(mid) || !Number.isFinite(top) || mid === top) return null;
+  return clamp100(60 + (value - mid) / (top - mid) * 40);
+}
+
+function kastPoint(value) {
+  if (!Number.isFinite(value)) return null;
+  const x = Math.min(100, Math.max(0, value));
+  for (let i = 1; i < KAST_CURVE.length; i += 1) {
+    const [x1, y1] = KAST_CURVE[i - 1];
+    const [x2, y2] = KAST_CURVE[i];
+    if (x <= x2) return y1 + (x - x1) / (x2 - x1) * (y2 - y1);
+  }
+  return 100;
+}
+
+// 子项缺失不补值，权重只在可用子项间归一。
+function compositeScore(parts) {
+  let sum = 0;
+  let weight = 0;
+  for (const part of parts) {
+    if (!Number.isFinite(part.score) || !Number.isFinite(part.weight) || part.weight <= 0) continue;
+    sum += part.score * part.weight;
+    weight += part.weight;
+  }
+  return weight ? sum / weight : null;
+}
+
+function mainPositionProfile(matches, roleOf) {
+  const count = new Map();
+  for (const match of matches || []) {
+    const role = typeof roleOf === 'function' ? roleOf(match) : match?.agentRole;
+    if (!POSITION_WEIGHTS[role]) continue;
+    count.set(role, (count.get(role) || 0) + 1);
+  }
+  if (!count.size) return { role: null, samples: 0, mix: [] };
+  const mix = [...count.entries()].sort((a, b) => b[1] - a[1]);
+  return { role: mix[0][0], samples: mix[0][1], mix };
+}
+
+// 首死 / Trade%：只从逐回合击杀事件派生。没有队伍信息（示例数据）时 Trade% 留空，不猜。
+function contactFromEvents(match, subject) {
+  const events = Array.isArray(match?.killEvents) ? match.killEvents : null;
+  if (!events || !events.length || !subject) return null;
+  const byRound = new Map();
+  const teamCount = new Map();
+  for (const event of events) {
+    const killer = String(event?.killer || '');
+    const victim = String(event?.victim || '');
+    if (!killer || !victim) continue;
+    if (killer === subject && event.team) {
+      const team = String(event.team);
+      teamCount.set(team, (teamCount.get(team) || 0) + 1);
+    }
+    const roundNum = Number(event.roundNum);
+    if (!Number.isFinite(roundNum)) continue;
+    if (!byRound.has(roundNum)) byRound.set(roundNum, []);
+    byRound.get(roundNum).push(event);
+  }
+  if (!byRound.size) return null;
+  const myTeam = [...teamCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  let rounds = 0;
+  let firstDeaths = 0;
+  let tradeDeaths = 0;
+  let traded = 0;
+  for (const list of byRound.values()) {
+    const ordered = list.slice().sort((a, b) => (Number(a.gametime) || 0) - (Number(b.gametime) || 0));
+    rounds += 1;
+    if (ordered[0] && String(ordered[0].victim) === subject) firstDeaths += 1;
+    ordered.forEach((event, index) => {
+      if (String(event.victim) !== subject) return;
+      if (!myTeam) return;
+      tradeDeaths += 1;
+      const killer = String(event.killer || '');
+      const avenged = ordered.slice(index + 1).some((next) => String(next.victim) === killer
+        && String(next.team || '') === myTeam);
+      if (avenged) traded += 1;
+    });
+  }
+  return {
+    rounds, firstDeaths, tradeDeaths, traded,
+    firstDeathRate: rounds ? firstDeaths / rounds : null,
+    tradeRate: tradeDeaths ? traded / tradeDeaths : null,
+    tradeable: Boolean(myTeam),
+  };
+}
+
+// 首接触后胜率：优先「队伍拿到首杀」的回合口径（逐回合 teamFirstBlood），
+// 没有队伍标记时回退到本人首杀的回合胜率。
+function contactWinFromLog(matches) {
+  let rounds = 0;
+  let wins = 0;
+  for (const match of matches || []) {
+    for (const round of match?.roundLog || []) {
+      if (Number(round?.round_num ?? 0) < 0) continue;
+      if (Number(round?.teamFirstBlood) !== 1) continue;
+      rounds += 1;
+      if (Number(round?.is_win) === 1) wins += 1;
+    }
+  }
+  return rounds >= 5 ? wins / rounds : null;
+}
+
+// 稳定性：先剔除掉线、挂机、异常短局，再按「低于本人均值 1.5σ 的崩盘局数量」评分。
+// 0 场崩盘 92；偶有一场 72；明显崩盘约三成 50；过半 35 以下。
+const STABILITY_ANCHORS = [[0.13, 62], [0.30, 50], [0.50, 35], [0.70, 22], [1, 15]];
+
+function stabilityScoreOf(crash, count) {
+  if (count < 4) return null;
+  if (crash <= 0) return 92;
+  if (crash === 1) return 72;
+  const ratio = crash / count;
+  if (ratio <= STABILITY_ANCHORS[0][0]) return 62;
+  for (let i = 1; i < STABILITY_ANCHORS.length; i += 1) {
+    const [r1, s1] = STABILITY_ANCHORS[i - 1];
+    const [r2, s2] = STABILITY_ANCHORS[i];
+    if (ratio <= r2) return Math.round(s1 + (ratio - r1) / (r2 - r1) * (s2 - s1));
+  }
+  return 15;
+}
+
+function stabilityModel(matches, limit = 15) {
+  const valid = [];
+  let excluded = 0;
+  for (const match of (matches || []).slice(0, limit)) {
+    if (match?.abnormal === true || match?.afk === true || match?.leave === true) { excluded += 1; continue; }
+    const acs = Number(match?.acs);
+    if (!Number.isFinite(acs) || acs <= 0) { excluded += 1; continue; }
+    const rounds = Number(match?.roundsWon || 0) + Number(match?.roundsLost || 0);
+    const activity = Number(match?.kills || 0) + Number(match?.deaths || 0) + Number(match?.assists || 0);
+    if (rounds > 0 && rounds < 8) { excluded += 1; continue; }   // 投降 / 掉线早退
+    if (rounds > 0 && activity === 0) { excluded += 1; continue; } // 挂机、全程未参与
+    valid.push(acs);
+  }
+  const count = valid.length;
+  if (count < 4) {
+    return { score: null, count, excluded, crash: 0, ratio: null, mean: null, sd: null, note: '样本不足' };
+  }
+  const mean = valid.reduce((sum, v) => sum + v, 0) / count;
+  const sd = Math.sqrt(valid.reduce((sum, v) => sum + (v - mean) ** 2, 0) / count);
+  const threshold = mean - 1.5 * sd;
+  const crash = valid.filter((v) => v < threshold).length;
+  return {
+    score: stabilityScoreOf(crash, count), count, excluded, crash,
+    ratio: count ? crash / count : null, mean, sd, threshold,
+    min: Math.min(...valid), max: Math.max(...valid),
+    note: crash === 0 ? '没有崩盘局' : `${crash} 场明显低于本人均值`,
+  };
+}
+
+// 位置适配评级：位置表现分 × 0.88 + 稳定性 × 0.12。
+// S 档 = 总分 ≥ 82 且稳定性 ≥ 70 且核心项不低于同段位水平（没有真值基线时用位置 60 分线）。
+function recentPositionModel(matches, options = {}) {
+  const {
+    limit = 15, kastFallback = null, roleOf = null, baseline = null,
+  } = options;
+  const recent = (matches || []).slice(0, limit);
+  const s = summarize(recent);
+  const position = mainPositionProfile(recent, roleOf);
+  const role = position.role;
+  const weights = POSITION_WEIGHTS[role] || GENERIC_WEIGHTS;
+  const bench = POSITION_BENCH[role] || GENERIC_BENCH;
+  const kast = Number.isFinite(Number(s.kast)) && Number(s.kast) > 0 ? Number(s.kast) : (Number(kastFallback) || null);
+
+  let contactRounds = 0;
+  let contactFirstDeaths = 0;
+  let contactFirstKills = 0;
+  let contactMatches = 0;
+  let tradeDeaths = 0;
+  let traded = 0;
+  let tradeable = false;
+  for (const match of recent) {
+    const contact = contactFromEvents(match, match?.subject);
+    if (!contact) continue;
+    contactRounds += contact.rounds;
+    contactFirstDeaths += contact.firstDeaths;
+    contactMatches += 1;
+    if (Number.isFinite(Number(match.firstKills))) contactFirstKills += Number(match.firstKills);
+    if (contact.tradeable) {
+      tradeable = true;
+      tradeDeaths += contact.tradeDeaths;
+      traded += contact.traded;
+    }
+  }
+
+  const fk = s.firstKills || {};
+  const metrics = {
+    acs: s.acs,
+    adr: s.adr,
+    kpr: s.rates?.kpr,
+    dpr: s.rates?.dpr,
+    kast,
+    trade: tradeable && tradeDeaths ? traded / tradeDeaths : null,
+    fkRate: Number.isFinite(Number(fk.rate)) ? Number(fk.rate) : null,
+    fkDiff: contactMatches ? (contactFirstKills - contactFirstDeaths) / contactMatches : null,
+    firstDeath: contactRounds ? contactFirstDeaths / contactRounds : null,
+    contactWin: contactWinFromLog(recent)
+      ?? (Number.isFinite(Number(fk.roundWinRate)) ? Number(fk.roundWinRate) / 100 : null),
+    conversion: Number.isFinite(s.sides?.attackWinRate) && Number.isFinite(s.sides?.defenseWinRate)
+      ? (Number(s.sides.attackWinRate) + Number(s.sides.defenseWinRate)) / 200 : null,
+  };
+
+  const scores = {
+    acs: benchPoint(metrics.acs, bench.acs[0], bench.acs[1]),
+    adr: benchPoint(metrics.adr, bench.adr[0], bench.adr[1]),
+    kpr: benchPoint(metrics.kpr, bench.kpr[0], bench.kpr[1]),
+    dpr: benchPoint(metrics.dpr, bench.dpr[0], bench.dpr[1]),
+    trade: benchPoint(metrics.trade, bench.trade[0], bench.trade[1]),
+    fkRate: benchPoint(metrics.fkRate, bench.fkRate[0], bench.fkRate[1]),
+    fkDiff: benchPoint(metrics.fkDiff, bench.fkDiff[0], bench.fkDiff[1]),
+    firstDeath: benchPoint(metrics.firstDeath, bench.firstDeath[0], bench.firstDeath[1]),
+    contactWin: benchPoint(metrics.contactWin, bench.contactWin[0], bench.contactWin[1]),
+    conversion: benchPoint(metrics.conversion, bench.conversion[0], bench.conversion[1]),
+    kast: kastPoint(kast),
+  };
+
+  const contactSub = CONTACT_SUB[role] || CONTACT_SUB.决斗;
+  const participationSub = PARTICIPATION_SUB[role] || PARTICIPATION_SUB.决斗;
+  const dims = [
+    {
+      key: 'output', label: '输出', weight: weights.output, primary: 'acs', digits: 0,
+      score: compositeScore([
+        { score: scores.acs, weight: 0.45 }, { score: scores.adr, weight: 0.35 }, { score: scores.kpr, weight: 0.20 },
+      ]),
+      parts: { acs: metrics.acs, adr: metrics.adr, kpr: metrics.kpr },
+    },
+    {
+      key: 'contact', label: '首杀/首接触', weight: weights.contact, primary: role === '决斗' ? 'fkRate' : 'contactWin', digits: role === '决斗' ? 1 : 1,
+      score: compositeScore(Object.entries(contactSub).map(([key, weight]) => ({ score: scores[key], weight }))),
+      parts: { fkRate: metrics.fkRate, fkDiff: metrics.fkDiff, firstDeath: metrics.firstDeath, contactWin: metrics.contactWin },
+    },
+    {
+      key: 'participation', label: '参与', weight: weights.participation, primary: 'kast', digits: 1,
+      score: compositeScore(Object.entries(participationSub).map(([key, weight]) => ({ score: scores[key], weight }))),
+      parts: { kast: metrics.kast, trade: metrics.trade },
+    },
+    {
+      key: 'survival', label: '生存', weight: weights.survival, primary: 'dpr', digits: 2,
+      score: compositeScore([{ score: scores.dpr, weight: 1 }]),
+      parts: { dpr: metrics.dpr },
+    },
+    {
+      key: 'conversion', label: '回合转化', weight: weights.conversion, primary: 'conversion', digits: 1,
+      score: compositeScore([{ score: scores.conversion, weight: 1 }]),
+      parts: { conversion: metrics.conversion, attack: s.sides?.attackWinRate, defense: s.sides?.defenseWinRate },
+    },
+  ].filter((dim) => dim.score !== null);
+
+  const weightSum = dims.reduce((sum, dim) => sum + dim.weight, 0);
+  const positionScore = weightSum ? dims.reduce((sum, dim) => sum + dim.score * dim.weight, 0) / weightSum : null;
+
+  const stability = stabilityModel(recent, limit);
+  const total = positionScore === null ? null
+    : stability.score === null ? positionScore : positionScore * 0.88 + stability.score * 0.12;
+
+  const coreDef = POSITION_CORE[role] || POSITION_CORE.决斗;
+  const coreValue = metrics[coreDef.key];
+  const coreScore = scores[coreDef.key];
+  const coreMid = Array.isArray(bench[coreDef.key]) ? bench[coreDef.key][0] : null;
+  const coreCoverage = coreDef.key === 'trade' || coreDef.key === 'conversion'
+    ? `${(coreMid * 100).toFixed(0)}%` : coreDef.key === 'dpr' ? `${coreMid}` : `${coreMid}%`;
+  let corePass = Number.isFinite(coreScore) && coreScore >= 60;
+  let coreNote = coreMid === null ? '位置 60 分线' : `位置基准 ${coreCoverage}`;
+  if (baseline) {
+    if (coreDef.key === 'fkRate' && Number.isFinite(Number(baseline.firstKillRate))) {
+      corePass = Number(metrics.fkRate) >= Number(baseline.firstKillRate);
+      coreNote = `同段位 ${Number(baseline.firstKillRate).toFixed(1)}%`;
+    } else if (coreDef.key === 'dpr' && Number.isFinite(Number(baseline.dpr))) {
+      corePass = Number(metrics.dpr) <= Number(baseline.dpr) * 1.02;
+      coreNote = `同段位 ${Number(baseline.dpr).toFixed(2)}`;
+    }
+  }
+
+  const gate = {
+    total: total !== null && total >= 82,
+    stability: Number.isFinite(stability.score) && stability.score >= 70,
+    core: corePass,
+  };
+  let tier = '—';
+  if (total !== null) {
+    if (gate.total && gate.stability && gate.core) tier = 'S';
+    else if (total >= 70) tier = 'A';
+    else if (total >= 60) tier = 'B';
+    else if (total >= 48) tier = 'C';
+    else tier = 'D';
+  }
+  const gateNote = total !== null && total >= 82 && tier !== 'S'
+    ? (!gate.stability ? '稳定性未到 70，卡在 S 门槛外' : (!gate.core ? `${coreDef.label} 未达同段位水平，卡在 S 门槛外` : ''))
+    : '';
+
+  const sorted = dims.slice().sort((a, b) => b.score - a.score);
+  return {
+    sample: recent.length,
+    position: role,
+    positionSamples: position.samples,
+    positionMix: position.mix,
+    score: total === null ? null : Math.round(total),
+    positionScore: positionScore === null ? null : Math.round(positionScore),
+    rawScore: positionScore,
+    tier, gate, gateNote,
+    dims,
+    weights, bench,
+    metrics, scores,
+    core: { ...coreDef, value: coreValue, score: coreScore, pass: corePass, note: coreNote },
+    stability,
+    kast,
+    s,
+    best: sorted[0] || null,
+    worst: sorted[sorted.length - 1] || null,
+  };
+}
+
 const analytics = {
   num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, migrateStoredMatches,
   summarize, breakdown, breakdownBy, mapAgentBreakdown,
   filterMatches, timeline, kd, kda, winRate, formatDate, relativeDate,
   competitiveOnly, sampleCounts, sideWinRates, sideSplit, firstKillSummary, weaponSummary, weaponsFromEvents,
-  rateSummary, sameTierBaseline,
+  rateSummary, sameTierBaseline, economyProfile, ECONOMY_BANDS, performanceAdvice, performanceSummary,
   parseStartedAt, isoStartedAt, normalizeMode, normalizeScoreboard,
   estimateAcs, estimateAdr, estimateKast, performanceRating, seasonForStartedAt, seasonLabel,
   registerSeasonLabels, shortSeasonName, validAcs, validKast, collectWeaponStats,
   eventLocations, mapBounds, mapPoint, orientPoint, heatmapPoints, maskContains,
+  recentPositionModel, stabilityModel, kastPoint, POSITION_WEIGHTS, POSITION_BENCH,
   SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
 };
 

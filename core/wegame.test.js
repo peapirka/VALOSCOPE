@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
-  CookieJar, parseSeasonReport, credentialStatus, isRefreshDue, WegameError,
+  CookieJar, parseSeasonReport, credentialStatus, isRefreshDue, refreshDelayMs, WegameError,
   syncCareer, loadSeasons, GAMEINFO_URL,
   buildAssetNames, battleToRawMatch, getBattleList, eventCoords,
   calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
@@ -56,6 +56,23 @@ test('normalizes percent values already expressed as 0-100', () => {
   assert.equal(row.winrate, 60);
   assert.equal(row.headshotRate, 31);
   assert.equal(row.kast, 75);
+});
+
+test('refreshDelayMs 按 nextRefreshAt 排期，过期立即续期，最长不超过 25 分钟', () => {
+  const now = Date.now();
+  // 没有 ct 或已被判失效：不能自动续期，交给重新扫码。
+  assert.equal(refreshDelayMs(null), null);
+  assert.equal(refreshDelayMs({ tgp_ticket: 't' }), null);
+  assert.equal(refreshDelayMs({ ct: 'c', needsRelogin: true }), null);
+  // 有排期就按排期提前换票（秒级时间戳，允许 2 秒误差）。
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) <= 2000, `${actual} 应接近 ${expected}`);
+  near(refreshDelayMs({ ct: 'c', nextRefreshAt: Math.floor(now / 1000) + 600 }, now), 600000);
+  // 已过期（排期在过去）时不能等，给了下限但也只等几秒。
+  assert.equal(refreshDelayMs({ ct: 'c', nextRefreshAt: Math.floor(now / 1000) - 600 }, now), 5000);
+  // 没有排期就按上次续期 + 80% 短票寿命估：600 秒 → 480 秒。
+  near(refreshDelayMs({ ct: 'c', authRefreshedAt: Math.floor(now / 1000), refresh_wt_span: 600 }, now), 480000);
+  // 寿命再长也不会超过 25 分钟，避免长时间不检查导致短票先过期。
+  assert.equal(refreshDelayMs({ ct: 'c', authRefreshedAt: Math.floor(now / 1000), refresh_wt_span: 3600 }, now), 1500000);
 });
 
 test('credential status and refresh scheduling', () => {

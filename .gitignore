@@ -17,6 +17,9 @@ diagnostics/
 # 宣传视频（体积较大，单独分发）
 docs/*.mp4
 
+# 宣传图渲染工作区（大图与压缩包，不进仓库；成品放 docs/screenshots）
+promo/
+
 # 编辑器与系统文件
 .vscode/
 .idea/

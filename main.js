@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, powerMonitor } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { AppStore } = require('./core/store');
@@ -379,6 +379,8 @@ async function runSmokeTest() {
     })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
+    await mainWindow.webContents.capturePage();
+    await new Promise((resolve) => setTimeout(resolve, 400));
     fs.writeFileSync(path.join(app.getPath('temp'), 'valoscope-smoke-output', 'smoke-map-detail.png'), (await mainWindow.webContents.capturePage()).toPNG());
     checks.mapDetailBack = await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('#mapDetailView [data-map-back]')?.click();
@@ -781,26 +783,42 @@ async function runSmokeTest() {
       const weaponKills = weaponDesc && /KPR/.test(weaponSection) && !/[0-9A-F]{8}-[0-9A-F-]{20,}/i.test(weaponSection)
         && weaponSection.includes('筛选时间范围内的竞技');
       const rpiNoWin = !html.includes('胜率 12%') && html.includes('胜率是这些表现的结果');
+      // 评级模型口径统一收在报告末尾的灰色口径区，RPI 卡片里只留结语，不再重复贴一遍长段说明。
+      const rpiCardStart = html.indexOf('THE TAKEAWAY');
+      const footStart = html.indexOf('<div class="foot">');
+      const rpiCard = rpiCardStart >= 0 && footStart > rpiCardStart ? html.slice(rpiCardStart, footStart) : '';
+      const modelNoteAtFoot = footStart > 0 && html.indexOf('评级模型口径（RPI）') > footStart
+        && !rpiCard.includes('模型口径');
+      // 结语是一段话：四段建议（英雄 / 地图 / 攻守 / 经济）拼成单个段落，不再切成四块卡片。
+      // 经济一栏必须来自 WeGame 官方 economyScore。
+      const adviceBlocks = (html.match(/class="advice-text"/g) || []).length === 1
+        && !html.includes('advice-item') && !html.includes('advice-item h4')
+        && html.includes('英雄方面，') && html.includes('地图方面，') && html.includes('攻守方面，') && html.includes('经济方面，')
+        && html.includes('官方经济评分') && !/。。/.test(html);
       // 视觉回归：八项核心指标都要有含义小字；同级格子（核心/结论/攻守/首杀）用统一最小高度，
       // 且禁止横向滚动条——图片导出不再叠加 CSS zoom，布局必须与 PDF 一致。
       const metricDefs = (html.match(/class="metric-def"/g) || []).length;
+      // 三项释义必须是用户确认过的白话口径，防止后续重构又改回术语堆砌。
+      const metricWording = ['表现分为综合评价，ACS 更能代表对于击杀的贡献值',
+        '拿到首杀更容易赢下该回合，该数据对于一突尤为重要',
+        '在回合内的参与率，局内白给次数多会导致该数据降低'].every((t) => html.includes(t));
       const layoutConsistent = html.includes('html,body{overflow-x:hidden;}')
         && ['min-height:98px', 'min-height:150px', 'min-height:176px', 'min-height:104px']
           .every((rule) => html.includes(rule));
       const structure = html.includes('一句话速览') && html.includes('攻守与首杀') && html.includes('跨赛幕成长曲线')
         && html.includes('需提升地图') && html.includes('低效常选') && html.includes('首杀率')
         && html.includes('VALOSCOPE RPI') && html.includes('--font-display') && html.includes('Noto Sans SC')
-        && html.includes('<th>DPR</th>') && core8 && frontDual && ratingSane && weaponKills && rpiNoWin && !html.includes('战斗评分 / 场')
+        && html.includes('<th>DPR</th>') && core8 && frontDual && ratingSane && weaponKills && rpiNoWin && modelNoteAtFoot && adviceBlocks && !html.includes('战斗评分 / 场')
         && html.includes('地图胜率与攻守') && html.includes('武器击杀数（从高到低）') && html.includes('强项')
         && !html.includes('还没有武器真值')
         && html.includes('ASSET://brand/avatar.png')
         && html.includes('class="cover-art" src="ASSET://agents/') && !html.includes('class="cover-art" src="ASSET://brand/')
         && (html.match(/[0-9]{1,2} 日/g) || []).length >= 2
         && insights >= 6 && html.includes('ASSET://') && html.includes('<svg') && !html.includes('最近对局')
-        && metricDefs === 8 && layoutConsistent;
+        && metricDefs === 8 && metricWording && layoutConsistent;
       const pdf = await window.valoscope.exportReport({ html, format: 'pdf', defaultName: 'smoke' });
       const png = await window.valoscope.exportReport({ html, format: 'image', defaultName: 'smoke' });
-      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, core8, frontDual, ratingValue, ratingSane, weaponKills, rpiNoWin, metricDefs, layoutConsistent, pdfPath: pdf.filePath, pngPath: png.filePath };
+      return { pdf: !pdf.canceled, png: !png.canceled, insights, structure, core8, frontDual, ratingValue, ratingSane, weaponKills, rpiNoWin, modelNoteAtFoot, adviceBlocks, metricDefs, metricWording, layoutConsistent, pdfPath: pdf.filePath, pngPath: png.filePath };
     })()`);
     // 报告 PNG 应是高清长图：deviceScaleFactor=2 让宽度随 DPI 提升（实测 >= 1400），不再叠加 CSS zoom。
     try {
@@ -918,6 +936,31 @@ async function runSmokeTest() {
         title,
       };
     })()`);
+    // 自动续期：冒烟里不能真的发请求，只验证通道存在且处于惰性状态；
+    // 再模拟一次「后台续期失败」推送，界面必须自己切成过期并给出重新扫码入口。
+    checks.autoRefresh = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const hasApi = typeof window.valoscope?.wegameRefreshNow === 'function';
+      const inert = hasApi ? await window.valoscope.wegameRefreshNow() : null;
+      return { hasApi, inert: Boolean(inert && inert.ok === false && inert.reason === 'smoke') };
+    })()`);
+    send('app:dataChanged', {
+      ...normalState,
+      wegameCredential: { linked: true, expired: false, expiresAt: Date.now() + 3600 * 1000 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    send('wegame:authExpired', { message: 'WeGame 登录态已过期，请重新扫码授权。' });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    fs.writeFileSync(path.join(outputDir, 'smoke-auth-expired.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    checks.autoRefreshExpired = await mainWindow.webContents.executeJavaScript(`(() => {
+      const status = document.querySelector('#dataWegameStatus');
+      const connect = document.querySelector('#dataWegameConnect');
+      const action = [...document.querySelectorAll('.toast-action')].reverse().find(b => b.textContent.includes('重新扫码'));
+      return {
+        statusWarn: Boolean(status?.classList.contains('warn')),
+        reconnectVisible: Boolean(connect && connect.textContent.includes('重新扫码')),
+        toastAction: Boolean(action),
+      };
+    })()`);
     // 关于页：导航项、检查更新 / 免责声明 / 联系作者三栏、版本来自主进程、邮箱与 B 站链接。
     checks.aboutPage = await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('.nav-item[data-page="about"]')?.click();
@@ -997,6 +1040,9 @@ async function runSmokeTest() {
       && checks.syncIpcError?.inlineButton === true && checks.syncIpcError?.toastAction === true
       && checks.syncIpcError?.reconnectVisible === true && checks.syncIpcError?.statusWarn === true
       && checks.syncIpcError?.cleanMessage === true
+      && checks.autoRefresh?.hasApi === true && checks.autoRefresh?.inert === true
+      && checks.autoRefreshExpired?.statusWarn === true && checks.autoRefreshExpired?.reconnectVisible === true
+      && checks.autoRefreshExpired?.toastAction === true
       && checks.syncIpcError?.opened === true && checks.syncIpcError?.title === '重新授权 WeGame'
       && smokeErrors.length === 0;
   } catch (error) {
@@ -1065,6 +1111,70 @@ function getCredentialStatus() {
 
 function getWegameCredential() {
   return store.getWegameCredential();
+}
+
+// ===== WeGame 票据自动续期 =====
+// 短票据 tgp_ticket 只有 30 分钟寿命，软件开着的时候按排期用 ct 无感换新票，
+// 用户不用反复扫码。ct 本身失效（别处登录把它踢了、闲置太久）时只能重新扫码，这一点改不了。
+let wegameRefreshTimer = null;
+let wegameRefreshBusy = false;
+// 同步进行中不动票据：同步自己会续期，两路同时拿同一个 ct 换票会互相把对方挤掉。
+let wegameSyncBusy = 0;
+
+function writeAuthLog(line) {
+  try {
+    const file = path.join(app.getPath('userData'), 'valoscope-auth.log');
+    const stamp = new Date().toISOString();
+    fs.appendFileSync(file, `${stamp} ${line}\n`, 'utf8');
+    if (fs.statSync(file).size > 256 * 1024) fs.writeFileSync(file, `${stamp} 日志超过 256KB，已重置。\n`, 'utf8');
+  } catch { /* 写日志失败不影响续期本身 */ }
+}
+
+function stopWegameRefresh() {
+  if (wegameRefreshTimer) clearTimeout(wegameRefreshTimer);
+  wegameRefreshTimer = null;
+}
+
+function scheduleWegameRefresh() {
+  stopWegameRefresh();
+  if (smokeMode) return;
+  if (wegameSyncBusy > 0) {
+    wegameRefreshTimer = setTimeout(scheduleWegameRefresh, 60 * 1000);
+    return;
+  }
+  const delay = wegame.refreshDelayMs(getWegameCredential());
+  if (delay === null) return;
+  wegameRefreshTimer = setTimeout(() => {
+    refreshWegameCredential('timer').finally(scheduleWegameRefresh);
+  }, delay);
+}
+
+// reason 只用于日志：timer / startup / resume / manual。
+async function refreshWegameCredential(reason = 'manual') {
+  if (smokeMode || wegameRefreshBusy || wegameSyncBusy > 0) return null;
+  const credential = getWegameCredential();
+  if (!credential?.ct || credential.needsRelogin) return null;
+  wegameRefreshBusy = true;
+  try {
+    const next = await wegame.refreshTicket(credential, store.accountId);
+    store.setWegameCredential(next);
+    writeAuthLog(`refresh ok (${reason}) wt_span=${next.refresh_wt_span || '?'} next=${next.nextRefreshAt || '?'}`);
+    // 只更新连接态，不推 app:dataChanged，免得打断用户正在填的表单。
+    send('wegame:authRefreshed', { status: wegame.credentialStatus(next), refreshedAt: Date.now() });
+    return next;
+  } catch (error) {
+    const detail = error?.detail || {};
+    writeAuthLog(`refresh fail (${reason}) ${error?.message || error} status=${detail.status ?? ''} code=${detail.code ?? ''} result=${detail.result ?? ''} state=${detail.state ?? ''} timeout=${detail.isTimeout ?? ''}`);
+    if (error?.authInvalid) {
+      try { store.setWegameCredential({ ...credential, needsRelogin: true }); } catch { /* 存不下也要让界面知道 */ }
+      send('wegame:authExpired', { message: error.message || 'WeGame 登录已过期，请重新扫码授权。' });
+      send('app:dataChanged', publicState());
+      stopWegameRefresh();
+    }
+    return null;
+  } finally {
+    wegameRefreshBusy = false;
+  }
 }
 
 function publicState() {
@@ -1217,6 +1327,8 @@ function registerIpc() {
           }
           send('wegame:qrStatus', { status: 'success', message: 'WeGame 账号已连接' });
           activeWegameQr = null;
+          // 刚换来的票据也有寿命，立刻排进自动续期队列。
+          scheduleWegameRefresh();
           const state = publicState();
           send('app:dataChanged', state);
           return state;
@@ -1242,9 +1354,20 @@ function registerIpc() {
   ipcMain.handle('wegame:logout', () => {
     // 只清 WeGame 票据；掌瓦登录态与本机战绩、赛幕汇总全部保留。
     store.clearWegameCredential();
+    stopWegameRefresh();
     const state = publicState();
     send('app:dataChanged', state);
     return state;
+  });
+
+  // 手动触发一次续期：界面在票据快到期时可以主动调用，失败按过期处理。
+  ipcMain.handle('wegame:refreshNow', async () => {
+    if (smokeMode) return { ok: false, reason: 'smoke' };
+    const next = await refreshWegameCredential('manual');
+    scheduleWegameRefresh();
+    return next
+      ? { ok: true, status: wegame.credentialStatus(next) }
+      : { ok: false, reason: 'unavailable' };
   });
 
   // 拉取全部赛幕汇总真值；票据过期时明确提示重新扫码，不静默降级。
@@ -1257,14 +1380,22 @@ function registerIpc() {
     const onCredentialUpdate = (next) => {
       try { store.setWegameCredential(next); } catch { /* 续期票据保留在内存即可 */ }
       // 服务端判失效时立刻把界面状态切成过期，数据页才会露出「重新扫码授权」。
-      if (next?.needsRelogin) send('app:dataChanged', publicState());
+      if (next?.needsRelogin) { send('app:dataChanged', publicState()); stopWegameRefresh(); }
+      else scheduleWegameRefresh();
     };
-    const result = await wegame.syncCareer(credential, {
-      subject: options.subject || store.data?.wegameSubject || undefined,
-      onCredentialUpdate,
-      accountKey,
-      onProgress: (progress) => send('wegame:syncProgress', progress),
-    });
+    wegameSyncBusy += 1;
+    let result;
+    try {
+      result = await wegame.syncCareer(credential, {
+        subject: options.subject || store.data?.wegameSubject || undefined,
+        onCredentialUpdate,
+        accountKey,
+        onProgress: (progress) => send('wegame:syncProgress', progress),
+      });
+    } finally {
+      wegameSyncBusy -= 1;
+      scheduleWegameRefresh();
+    }
     // 段位历史：按赛幕取每幕最高段位，与掌瓦同步留下的当前段位合并，同赛幕同段位不重复。
     const history = Array.isArray(store.data.rankHistory) ? store.data.rankHistory.slice() : [];
     const known = new Set(history.map((item) => `${item.season || ''}:${item.rankTier ?? (item.rank || '')}`));
@@ -1332,7 +1463,8 @@ function registerIpc() {
     const onCredentialUpdate = (next) => {
       try { store.setWegameCredential(next); } catch { /* 续期票据保留在内存即可 */ }
       // 服务端判失效时立刻把界面状态切成过期，数据页才会露出「重新扫码授权」。
-      if (next?.needsRelogin) send('app:dataChanged', publicState());
+      if (next?.needsRelogin) { send('app:dataChanged', publicState()); stopWegameRefresh(); }
+      else scheduleWegameRefresh();
     };
     const assetDir = path.join(__dirname, 'assets');
     let localAssets = {};
@@ -1342,14 +1474,21 @@ function registerIpc() {
         maps: JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data || [],
       };
     } catch { /* 素材缺失时仅用 WeGame 资料，中文名可能退化为未知 */ }
-    const result = await wegame.syncBattles(credential, {
-      subject: options.subject || store.data?.wegameSubject || undefined,
-      roundDetailLimit: 10,
-      localAssets,
-      onCredentialUpdate,
-      accountKey,
-      onProgress: (progress) => send('wegame:syncProgress', progress),
-    });
+    wegameSyncBusy += 1;
+    let result;
+    try {
+      result = await wegame.syncBattles(credential, {
+        subject: options.subject || store.data?.wegameSubject || undefined,
+        roundDetailLimit: 10,
+        localAssets,
+        onCredentialUpdate,
+        accountKey,
+        onProgress: (progress) => send('wegame:syncProgress', progress),
+      });
+    } finally {
+      wegameSyncBusy -= 1;
+      scheduleWegameRefresh();
+    }
     const matches = result.matches.map((raw) => {
       const match = normalizeMatch(raw);
       const detail = result.details.find((item) => item.id === match.id && item.ok);
@@ -1612,6 +1751,13 @@ app.whenReady().then(() => {
   }));
   registerIpc();
   createWindow();
+  // 启动即续期一次（票据可能是在关机期间过期的），并排好后续自动续期。
+  // 失败不阻塞界面：refreshWegameCredential 内部会把过期状态推给渲染层。
+  refreshWegameCredential('startup').finally(scheduleWegameRefresh);
+  // 睡眠/休眠醒来后票据大概率已经过期，先续再排期。
+  const refreshAfterSleep = () => { refreshWegameCredential('resume').finally(scheduleWegameRefresh); };
+  powerMonitor.on('resume', refreshAfterSleep);
+  powerMonitor.on('unlock-screen', refreshAfterSleep);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -1621,5 +1767,8 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  stopWegameRefresh();
   if (process.platform !== 'darwin') app.quit();
 });
+
+app.on('before-quit', stopWegameRefresh);

@@ -495,16 +495,29 @@ async function refreshTicket(credential, accountKey = '') {
     local_is_new_user: 0, user_id: String(credential.tgp_id || ''),
   };
   const response = await httpPost(REFRESH_URL, { body: payload, jar, timeout: 25000 });
+  // 失败原因带在 error.detail 里：主进程会写进本地 auth 日志，
+  // 下次「票据过期」就能分清是 ct 到期、被别处登录踢掉，还是网络问题。
+  const detail = { status: response.status };
   if (response.status !== 200) {
-    throw new WegameError('WeGame 续期失败，请重新扫码授权。', true);
+    const error = new WegameError('WeGame 续期失败，请重新扫码授权。', true);
+    error.detail = detail;
+    throw error;
   }
   let body;
   try { body = await response.json(); } catch { throw new WegameError('WeGame 续期返回异常。', true); }
   const data = body?.data && typeof body.data === 'object' ? body.data : {};
+  Object.assign(detail, {
+    code: body?.code, result: data.result,
+    isTimeout: data.is_timeout, state: data.state,
+  });
   const invalid = ![undefined, null, 0, '0'].includes(body?.code)
     || ![undefined, null, 0, '0'].includes(data.result)
     || data.is_timeout === 1 || data.state === 'login_from_another_client';
-  if (invalid) throw new WegameError('WeGame 登录态已过期，请重新扫码授权。', true);
+  if (invalid) {
+    const error = new WegameError('WeGame 登录态已过期，请重新扫码授权。', true);
+    error.detail = detail;
+    throw error;
+  }
   const info = data.ct_info && typeof data.ct_info === 'object' ? data.ct_info : data;
   const ticket = jar.get('tgp_ticket') || info.wt;
   const newCt = info.ct;
@@ -528,6 +541,21 @@ function isRefreshDue(credential) {
   if (!credential.authRefreshedAt) return true;
   const span = Math.max(600, Number(credential.refresh_wt_span) || 1800) * 1000;
   return Date.now() >= credential.authRefreshedAt * 1000 + span * 0.65;
+}
+
+// 后台自动续期的等待时长（毫秒）。短票据只有 30 分钟，软件开着时按 nextRefreshAt 提前换票，
+// 没有排期就按上次续期时间 + 80% 短票寿命估。返回 null 表示这个票据已经无法自动续（没有 ct 或已被判失效）。
+const AUTO_REFRESH_MIN_MS = 5 * 1000;
+const AUTO_REFRESH_MAX_MS = 25 * 60 * 1000;
+function refreshDelayMs(credential, now = Date.now()) {
+  if (!credential?.ct || credential.needsRelogin) return null;
+  const span = Math.max(600, Number(credential.refresh_wt_span) || 1800) * 1000;
+  const scheduled = Number(credential.nextRefreshAt);
+  const target = Number.isFinite(scheduled) && scheduled > 0
+    ? scheduled * 1000
+    : (Number(credential.authRefreshedAt) || 0) * 1000 + span * 0.8;
+  if (!target) return Math.round(Math.min(AUTO_REFRESH_MAX_MS, span * 0.8));
+  return Math.min(AUTO_REFRESH_MAX_MS, Math.max(AUTO_REFRESH_MIN_MS, Math.round(target - now)));
 }
 
 // 生涯接口统一 POST 客户端：自动续期一次，401/403 时再强制续期重试一次。
@@ -951,6 +979,9 @@ function battleToRawMatch(battle, assets = { maps: new Map(), agents: new Map() 
     plants: Number.isFinite(Number(me.plantCount)) ? Number(me.plantCount) : null,
     defuses: Number.isFinite(Number(me.defuseCount)) ? Number(me.defuseCount) : null,
     clutch: Number.isFinite(Number(me.clutchCount)) ? Number(me.clutchCount) : null,
+    // 官方经济评分：回合制模式为 0-100 量级（竞技实测 42-101），乱斗类按击杀经济计分、量纲不同，
+    // 由 normalizeMatch 按模式过滤，死斗不提供时保持 null。
+    economyScore: Number.isFinite(Number(me.economyScore)) && Number(me.economyScore) > 0 ? Number(me.economyScore) : null,
     tier: Number(battle.competitiveTier) || null,
     score: Number.isFinite(score) ? score : null,
     roundsWon: Number(battle.roundsWon) || 0,
@@ -1145,7 +1176,7 @@ function credentialStatus(credential) {
 module.exports = {
   WegameError, CookieJar, createQr, pollQr, exchangeTicket, refreshTicket,
   createQrQq, pollQrQq, exchangeTicketQq, calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
-  isRefreshDue, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
+  isRefreshDue, refreshDelayMs, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
   credentialStatus, expiresAtOf, summarizeCareerSeasons, GAMEINFO_URL,
   loadGameInfo, buildAssetNames, getBattleList, battleCursor, getBattleDetail, getRoundList, getRoundDetail,
   battleToRawMatch, syncBattles, eventCoords, apiPost, parseWeaponStats,

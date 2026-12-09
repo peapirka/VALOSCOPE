@@ -154,41 +154,9 @@
     }).join('')}</div>`;
   }
 
-  // 自建「近期表现模型」：只读最近 15 场竞技，综合枪法、参与度、首杀与稳定性，
-  // 输出 0-100 的 RPI 分数与可执行建议。缺失项不补，权重在可用指标间重新归一。
-  function recentModel(matches, kastFallback) {
-    const recent = (matches || []).slice(0, 15);
-    const s = A.summarize(recent);
-    const kast = num(s.kast) ? s.kast : kastFallback;
-    const dims = [
-      { key: 'acs', label: 'ACS', value: s.acs, base: 210, weight: 0.24, unit: '' },
-      { key: 'kast', label: 'KAST', value: kast, base: 70, weight: 0.2, unit: '%' },
-      { key: 'kpr', label: 'KPR', value: s.rates?.kpr, base: 0.72, weight: 0.16, unit: '' },
-      { key: 'adr', label: 'ADR', value: s.adr, base: 135, weight: 0.16, unit: '' },
-      { key: 'fk', label: '首杀率', value: s.firstKills?.rate, base: 17, weight: 0.12, unit: '%' },
-    ].map((d) => {
-      const score = num(d.value) ? clamp(50 + (d.value - d.base) / d.base * 55, 0, 100) : null;
-      return { ...d, score };
-    });
-    const available = dims.filter((d) => d.score !== null);
-    const weightSum = available.reduce((sum, d) => sum + d.weight, 0);
-    const baseScore = weightSum ? available.reduce((sum, d) => sum + d.score * d.weight, 0) / weightSum : null;
-    // 稳定性：最近 15 场 ACS 的离散度，越稳加分。
-    const acsValues = recent.map((m) => m.acs).filter(num);
-    let stability = null;
-    if (acsValues.length >= 4) {
-      const mean = acsValues.reduce((a, b) => a + b, 0) / acsValues.length;
-      const sd = Math.sqrt(acsValues.reduce((a, b) => a + (b - mean) ** 2, 0) / acsValues.length);
-      stability = clamp(100 - (mean ? sd / mean * 220 : 40), 0, 100);
-    }
-    const score = baseScore === null ? null : stability === null ? baseScore : baseScore * 0.82 + stability * 0.18;
-    const tier = score === null ? '—' : score >= 80 ? 'S' : score >= 70 ? 'A' : score >= 60 ? 'B' : score >= 48 ? 'C' : 'D';
-    const sorted = available.slice().sort((a, b) => b.score - a.score);
-    return {
-      sample: recent.length, score: score === null ? null : Math.round(score), tier,
-      dims, best: sorted[0] || null, worst: sorted[sorted.length - 1] || null, stability, s,
-    };
-  }
+  // 「近期表现模型」主体在 core/analytics.js 的 recentPositionModel：按主位置分别校准，
+  // 报告层只负责取数与呈现。位置判定依赖英雄职责，所以这里把 role 解析器交给它。
+  const positionLabel = (role) => (role ? `${role}位` : '位置未知');
 
   function buildReport(data, assets, options = {}) {
     if (typeof A.registerSeasonLabels === 'function') A.registerSeasonLabels(data.careerSeasons);
@@ -290,13 +258,13 @@
     // 每项：[标签, 主值, 注释, 副值?, 副值单位?, 指标含义]；副值存在时按总览样式做双值卡。
     // 第一项表现评分（WeGame 真值）+ ACS（真值派生），第二项 KDA + KD，与总览前两项同构。
     const metrics = [
-      ['表现评分 / ACS', fmt(s.rating, 0), `${s.samples.rating || 0} 场表现评分真值 · ${s.samples.acs || 0} 场 ACS 派生${tierNote('rating', 0)}`, fmt(s.acs, 0), 'ACS', '表现评分 = WeGame 官方评分（13.06 起取代 ACS）；ACS = 按伤害/击杀/助攻派生的平均战斗分'],
+      ['表现评分 / ACS', fmt(s.rating, 0), `${s.samples.rating || 0} 场表现评分真值 · ${s.samples.acs || 0} 场 ACS 派生${tierNote('rating', 0)}`, fmt(s.acs, 0), 'ACS', '表现分为综合评价，ACS 更能代表对于击杀的贡献值'],
       ['KDA / KD', fmt(s.kda, 2), `${fmt(s.avgKills, 1)} 击杀 / ${fmt(s.avgDeaths, 1)} 死亡 / ${fmt(s.avgAssists, 1)} 助攻${tierNote('kda', 2)}`, fmt(s.kd, 2), 'KD', 'KDA =（击杀+助攻）÷死亡；KD = 击杀÷死亡'],
       ['KPR / DPR', fmt(s.rates?.kpr, 2), `击杀 / 死亡 ÷ 回合${tierNote('kpr', 2)}`, fmt(s.rates?.dpr, 2), 'DPR', '每回合击杀数 / 每回合死亡数，衡量输出频率与生存效率'],
-      ['首杀率', pct(fkRate, 1), fk.samples ? `${fk.total} 次 / ${fk.rounds} 回合` : '暂无真值', undefined, undefined, '率先击杀的回合占全部回合的比例'],
+      ['首杀率', pct(fkRate, 1), fk.samples ? `${fk.total} 次 / ${fk.rounds} 回合` : '暂无真值', undefined, undefined, '拿到首杀更容易赢下该回合，该数据对于一突尤为重要'],
       ['WIN RATE', pct(s.winRate, 0), `${s.count} 场竞技`, undefined, undefined, '获胜场次占总场次的比例'],
       ['ADR', fmt(s.adr, 0), `回合加权${tierNote('adr', 0)}`, undefined, undefined, 'Average Damage per Round，每回合对敌方造成的平均伤害'],
-      ['KAST', pct(kastValue, 0), kastNote, undefined, undefined, '回合中有击杀、助攻、存活或完成交换的比例'],
+      ['KAST', pct(kastValue, 0), kastNote, undefined, undefined, '在回合内的参与率，局内白给次数多会导致该数据降低'],
       ['爆头率', pct(s.hs, 1), `${s.samples.hs || 0} 场真值${tierNote('hs', 1)}`, undefined, undefined, '爆头击杀占全部击杀的比例'],
     ];
     const metricCards = metrics.map(([label, value, note, secondary, unit, meaning]) => {
@@ -425,20 +393,55 @@
       { valueKey: 'value', color: '#ff4655', digits: 0, suffix: '%', max: 100, limit: 6,
         img: (a) => assetImg('agents', a.name, a.latest?.agentId, idx) });
 
-    // ===== 近期表现模型 =====
-    const model = recentModel(scoped, kastFallback);
-    const modelDims = model.dims.filter((d) => d.score !== null)
-      .map((d) => `<div class="rpi-dim"><span>${esc(d.label)}</span><div class="rpi-track"><div class="rpi-fill" style="width:${d.score.toFixed(0)}%"></div></div><b>${d.score.toFixed(0)}</b></div>`).join('');
+    // ===== 近期表现模型（按主位置校准）=====
+    const roleOf = (m) => roleMap.get(idx.norm(m.agent)) || m.agentRole || null;
+    const model = A.recentPositionModel(scoped, { kastFallback, roleOf, baseline: tierBase });
+    const modelDims = model.dims.map((d) => `<div class="rpi-dim"><span>${esc(d.label)}<i>${Math.round(d.weight * 100)}%</i></span><div class="rpi-track"><div class="rpi-fill" style="width:${d.score.toFixed(0)}%"></div></div><b>${d.score.toFixed(0)}</b></div>`).join('');
+    const coreValueText = (() => {
+      const v = model.core.value;
+      if (!num(v)) return '—';
+      if (model.core.key === 'dpr') return v.toFixed(2);
+      if (model.core.key === 'trade') return pct(v * 100, 1);
+      if (model.core.key === 'conversion') return pct(v * 100, 1);
+      return pct(v, 1);
+    })();
+    const stabilityText = (() => {
+      const st = model.stability;
+      if (!num(st.score)) return '样本不足 4 场，稳定性暂不计入。';
+      const clean = st.excluded ? `（已剔除 ${st.excluded} 场掉线/挂机/异常短局）` : '';
+      const span = num(st.min) && num(st.max) ? `，${st.count} 场 ACS 区间 ${Math.round(st.min)}–${Math.round(st.max)}` : '';
+      if (st.score >= 85) return `稳定性 ${st.score}：${clean}没有出现低于本人均值 1.5σ 的崩盘局${span}，下限很稳。`;
+      if (st.score >= 70) return `稳定性 ${st.score}：${clean}偶有一场明显拉胯${span}，但整体下限还在。`;
+      if (st.score >= 50) return `稳定性 ${st.score}：${clean}约三成对局低于自己的平均水准${span}，下限不稳。`;
+      return `稳定性 ${st.score}：${clean}崩盘局偏多${span}，手感依赖明显。`;
+    })();
     const modelText = (() => {
       if (!model.sample || model.score === null) return '同步更多竞技对局后，模型会给出近期表现读数。';
       const lines = [];
-      const grade = { S: '近期状态处在高位，属于可以主动加快节奏的阶段', A: '近期状态稳定偏好，细节做好就能继续上行', B: '近期表现中规中矩，赢面和失误基本对冲', C: '近期状态偏冷，需要先把下限稳住', D: '近期表现明显低于你的正常水准' }[model.tier] || '近期表现有待观察';
-      lines.push(`VALOSCOPE 近期表现模型（RPI）读取最近 ${model.sample} 场竞技，给出 ${model.score} 分 / ${model.tier} 档：${grade}。`);
-      if (model.best) lines.push(`模型里最强的一项是${model.best.label}（${model.best.score.toFixed(0)} 分），这是当前最能依赖的能力。`);
-      if (model.worst) lines.push(`拖后腿的是${model.worst.label}（${model.worst.score.toFixed(0)} 分），接下来几场优先修这一项，收益最直接。`);
-      if (num(model.stability)) lines.push(model.stability >= 65 ? '表现波动不大，说明打法可复制，不需要靠手感吃饭。' : '表现波动偏大，建议固定开局套路与站位，先把下限拉平。');
+      const grade = {
+        S: '该位置稳定顶尖，是可以在同级对局里持续压制的水准',
+        A: '高于该位置中位水平，只差最后一两项就能进 S',
+        B: '基本贴着该位置的中位水平，赢面和失误互相抵消',
+        C: '低于该位置中位水平，先把下限稳住再谈上限',
+        D: '明显低于该位置中位水平，需要先修基础项',
+      }[model.tier] || '近期表现有待观察';
+      const posText = model.position ? `${positionLabel(model.position)}（${model.sample} 场里占 ${model.positionSamples} 场）` : '位置未知（英雄职责未能解析，按四位置均值校准）';
+      lines.push(`按主位置校准：你最近 ${model.sample} 场竞技的主位置是${posText}。位置表现分 ${model.positionScore}，稳定性 ${num(model.stability.score) ? model.stability.score : '—'}，总分 ${model.score} / ${model.tier} 档：${grade}。`);
+      if (model.best) lines.push(`五项里你做得最好的是${model.best.label}（${model.best.score.toFixed(0)} 分，占 ${Math.round(model.best.weight * 100)}%），可以继续作为打法支点。`);
+      if (model.worst && model.worst.key !== model.best?.key) lines.push(`最拖后腿的是${model.worst.label}（${model.worst.score.toFixed(0)} 分，占 ${Math.round(model.worst.weight * 100)}%），优先补这一项的收益最大。`);
+      lines.push(`核心项是${model.core.label}（${coreValueText}，${model.core.note}），${model.core.pass ? '已经达到该位置水平，S 档的核心门槛满足' : '尚未达到该位置水平，这是上 S 档的硬门槛'}。`);
+      lines.push(stabilityText);
+      if (model.gateNote) lines.push(`当前总分已过 82，但${model.gateNote}。`);
       return lines.join('');
     })();
+
+    // ===== 结语补充：英雄 / 地图 / 攻守 / 经济 =====
+    // 规则在 core 的 performanceAdvice 里，这里把四段成句文本拼成一段自然的话，不分卡片。
+    const economy = A.economyProfile(scoped);
+    const adviceText = A.performanceSummary({
+      agents: agentRows, maps: mapRows, sides: s.sides, economy, overallWinRate: s.winRate,
+    });
+    const adviceHtml = adviceText ? `<p class="advice-text">${esc(adviceText)}</p>` : '';
 
     const emptyNote = (!careerSeasons.length && scoped.length)
       ? '<div class="notice">跨赛幕曲线需要先同步一次 WeGame 全赛幕；当前只展示已同步对局覆盖的赛幕。</div>'
@@ -526,6 +529,7 @@
   .empty{color:#98a1b0;background:#fafbfc;border:1px dashed #dfe3ea;border-radius:8px;padding:16px;text-align:center;font-size:11px;margin-top:12px;}
   .notice{background:#fff8e8;border-left:3px solid #e9b949;padding:10px 13px;font-size:11px;color:#7a6631;border-radius:0 6px 6px 0;margin:12px 0;}
   .foot{margin-top:24px;padding-top:12px;border-top:1px solid #e2e6ec;font-size:9px;color:#98a1b0;line-height:1.8;}
+  .foot-k{color:#5f6b7c;font-weight:800;}
   .page-break{page-break-inside:avoid;}
   .cover-art{position:absolute;right:-30px;bottom:-40px;height:330px;width:auto;opacity:.28;object-fit:contain;
     -webkit-mask-image:linear-gradient(to bottom,#000 40%,transparent 100%);mask-image:linear-gradient(to bottom,#000 40%,transparent 100%);pointer-events:none;}
@@ -570,14 +574,18 @@
   .rpi-title{font-size:18px;font-weight:800;color:#fff;margin:2px 0 10px;display:flex;align-items:baseline;gap:10px;}
   .rpi-score{font-size:30px;color:#ff6b78;letter-spacing:-1px;}
   .rpi-grade{font-size:12px;padding:2px 9px;border-radius:20px;background:rgba(255,70,85,.16);color:#ff8a95;font-weight:800;}
+  .rpi-pos{font-size:11px;padding:2px 9px;border-radius:20px;background:rgba(255,255,255,.1);color:#c7d0dc;font-weight:700;}
   .rpi-dims{display:grid;grid-template-columns:1fr 1fr;gap:7px 18px;margin:12px 0 14px;}
   .rpi-dim{display:flex;align-items:center;gap:8px;font-size:10px;color:#c7d0dc;}
-  .rpi-dim>span{width:52px;flex:0 0 52px;color:#9aa6b6;}
+  .rpi-dim>span{width:92px;flex:0 0 92px;color:#9aa6b6;display:flex;justify-content:space-between;align-items:baseline;gap:6px;}
+  .rpi-dim>span i{font-style:normal;font-size:9px;color:#788496;}
+  .rpi-dim:nth-child(5){grid-column:1 / -1;}
   .rpi-track{flex:1;height:6px;border-radius:4px;background:rgba(255,255,255,.1);overflow:hidden;}
   .rpi-fill{height:100%;border-radius:4px;background:linear-gradient(90deg,#ff4655,#ff8a95);}
   .rpi-dim b{width:24px;text-align:right;color:#fff;}
   .rpi p{margin:0;font-size:12px;line-height:1.9;color:#d7dde8;}
   .rpi p+p{margin-top:8px;}
+  .rpi .advice-text{margin-top:10px;font-size:12px;line-height:1.9;color:#d7dde8;}
 </style></head><body>
   <div class="cover">
     ${heroIcon ? `<img class="cover-art" src="${heroIcon}" alt="">` : ''}
@@ -651,15 +659,16 @@
 
     <section class="rpi page-break">
       <div class="kicker">THE TAKEAWAY · 近期表现模型</div>
-      <div class="rpi-title">VALOSCOPE RPI <span class="rpi-score">${model.score === null ? '—' : model.score}</span><span class="rpi-grade">${esc(model.tier)} 档</span></div>
+      <div class="rpi-title">VALOSCOPE RPI <span class="rpi-score">${model.score === null ? '—' : model.score}</span><span class="rpi-grade">${esc(model.tier)} 档</span><span class="rpi-pos">${esc(model.position ? `${model.position}位 · 主位置` : '位置未知')}</span></div>
       <div class="rpi-dims">${modelDims || '<div class="rpi-dim"><span>数据</span><div class="rpi-track"><div class="rpi-fill" style="width:0%"></div></div><b>—</b></div>'}</div>
       <p>${esc(modelText)}</p>
-      <p>模型只读最近 15 场竞技，不做多赛季加权；权重为 ACS 24%、KAST 20%、KPR 16%、ADR 16%、首杀率 12%，再叠加 18% 的稳定性。胜率是这些表现的结果，不是原因，因此不纳入权重。缺失指标不补值，权重在可用项间重新归一。</p>
+      ${adviceHtml}
     </section>
 
     <div class="foot">
-      数据口径：仅竞技模式、仅统计${days > 0 ? `近 ${days} 天` : '全部时间'}范围内的对局，全部来自 WeGame 账号接口（对局列表、单场详情、逐回合与逐回合事件、全赛幕汇总、武器统计）。<br>
-      表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS，几百量级）；ACS = 经典平均战斗分，按 WeGame 真值（伤害 + 击杀×110 + 助攻×25 + 多杀×50）÷回合派生，标「算」，不是单场总战斗分 statsScore。ADR、KPR、DPR、KAST、首杀率、爆头率均按回合或场次加权；单场 KAST 缺失时按用户许可退到当前赛幕官方 KAST 并注明。武器区按击杀数降序，选时间范围时只用范围内对局。<br>
+      <b class="foot-k">数据口径</b>：仅竞技模式、仅统计${days > 0 ? `近 ${days} 天` : '全部时间'}范围内的对局，全部来自 WeGame 账号接口（对局列表、单场详情、逐回合与逐回合事件、全赛幕汇总、武器统计）。<br>
+      <b class="foot-k">评分口径</b>：表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS，几百量级）；ACS = 经典平均战斗分，按 WeGame 真值（伤害 + 击杀×110 + 助攻×25 + 多杀×50）÷回合派生，标「算」，不是单场总战斗分 statsScore。ADR、KPR、DPR、KAST、首杀率、爆头率均按回合或场次加权；单场 KAST 缺失时按用户许可退到当前赛幕官方 KAST 并注明。武器区按击杀数降序，选时间范围时只用范围内对局。<br>
+      <b class="foot-k">评级模型口径（RPI）</b>：只读最近 15 场竞技，先按英雄职责判定主位置，再用该位置自己的基准表与权重算位置表现分（中位记 60 分、顶尖记 100 分），总分 = 位置表现分 × 88% + 稳定性 × 12%。维度权重（输出 / 首杀接触 / 参与 / 生存 / 回合转化）：决斗 35·25·15·15·10，先锋 25·20·30·15·10，控场 20·10·15·25·30，哨卫 15·10·20·25·30。首杀率只作决斗位核心项，其他位置看首死率、首杀差、首接触后胜率与 Trade%（本人阵亡后队友换掉凶手，由逐回合击杀事件派生），不对首杀率直接扣分。KAST 走分段映射（75%→60、85%→75、92%→88、97%→95、100%→100）。稳定性先剔除掉线、挂机与异常短局（回合 &lt; 8 或全程无击杀/死亡/助攻），再按低于本人均值 1.5σ 的崩盘局数量评分。S 档要求总分 ≥82、稳定性 ≥70，且该位置核心项不低于同段位水平。胜率是这些表现的结果，不是原因，因此不纳入权重；缺失指标不补值，权重在可用项间重新归一。<br>
       VALOSCOPE 无畏档案 · 数据仅存本地 · ${esc(dateText)}
     </div>
   </div>

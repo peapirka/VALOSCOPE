@@ -125,6 +125,7 @@ function createPreviewApi() {
     exportReport: async () => { throw new Error('浏览器预览模式无法生成报告，请使用桌面版。'); },
     minimize: () => {}, maximize: () => {}, close: () => {},
     onWegameQrCreated: noopEvent, onWegameQrStatus: noopEvent, onWegameSyncProgress: noopEvent,
+    onWegameAuthRefreshed: noopEvent, onWegameAuthExpired: noopEvent,
     onDataChanged: noopEvent, onSettingsChanged: noopEvent, onThemeChanged: noopEvent, onNotice: noopEvent,
     onUpdateProgress: noopEvent,
   };
@@ -442,11 +443,11 @@ function renderOverview() {
     : `${kast >= 75 ? '强项 · 交火参与充分' : kast >= 65 ? '交火参与稳定' : '偏低 · 注意补枪与沟通'} · ${kastInfo.source}`;
   const metrics = [
     {
-      label: '表现评分 / ACS', title: '表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS，几百量级）；ACS = 经典平均战斗分，按伤害/击杀/助攻真值派生',
+      label: '表现评分 / ACS', title: '表现分为综合评价（WeGame performanceScore 真值，13.06 起取代 ACS，几百量级）；ACS 更能代表对于击杀的贡献值，按伤害/击杀/助攻真值派生',
       value: fmt(s.rating, 0), unit: '评分',
       secondary: {
         value: fmt(s.acs, 0), unit: 'ACS',
-        title: 'ACS = 经典平均战斗分，按 WeGame 真值（伤害 + 击杀 110 + 助攻 25 + 多杀 50）÷回合计算，非官方直给',
+        title: 'ACS 更能代表对于击杀的贡献值：按 WeGame 真值（伤害 + 击杀 110 + 助攻 25 + 多杀 50）÷回合派生，非官方直给',
       },
       sub: `${s.samples.rating || 0} 场表现评分真值${s.samples.acs ? ` · ${s.samples.acs} 场 ACS 派生` : ''}${ref('rating', 0)}${s.acsDelta === null ? '' : ` · 较前 5 场${s.acsDelta >= 0 ? '+' : ''}${s.acsDelta.toFixed(1)}`}`,
       icon: 'bolt', accent: '#ff4655', cls: s.acsDelta >= 0 ? 'positive' : 'negative', est: false,
@@ -463,10 +464,10 @@ function renderOverview() {
       value: fmt(s.rates?.kpr, 2), unit: 'KPR', secondary: { value: fmt(s.rates?.dpr, 2), unit: 'DPR', title: 'DPR = 死亡÷回合数，越低越好' },
       sub: `${s.rates?.kills ?? 0} 杀 / ${s.rates?.deaths ?? 0} 死 / ${s.rates?.rounds ?? 0} 回合${ref('kpr', 2)}`, icon: 'crosshair', accent: '#7dd3fc',
     },
-    { label: '首杀率', title: '首杀率 = 首杀数÷回合数，首杀数来自 WeGame 单场详情真值', value: fmt(s.firstKills?.rate, 1), unit: '%', sub: s.firstKills?.samples ? `${s.firstKills.total} 次首杀 / ${s.firstKills.rounds} 回合${ref('firstKillRate', 1, '%')}` : 'WeGame 未提供首杀真值', icon: 'target', accent: '#8aa8ff' },
+    { label: '首杀率', title: '拿到首杀更容易赢下该回合，该数据对于一突尤为重要。首杀率 = 首杀数÷回合数，首杀数来自 WeGame 单场详情真值', value: fmt(s.firstKills?.rate, 1), unit: '%', sub: s.firstKills?.samples ? `${s.firstKills.total} 次首杀 / ${s.firstKills.rounds} 回合${ref('firstKillRate', 1, '%')}` : 'WeGame 未提供首杀真值', icon: 'target', accent: '#8aa8ff' },
     { label: 'WIN RATE', title: '胜率 = 胜场÷（胜场+负场），平局不计入', value: fmt(s.winRate, 0), unit: '%', sub: `${s.count} 场有效统计`, icon: 'trophy', accent: '#e9c46a' },
     { label: '场均伤害', title: 'ADR = 回合伤害÷回合数，来自 WeGame 单场详情与逐回合真值', value: fmt(s.adr, 0), unit: 'ADR', sub: s.adr === null ? 'WeGame 未提供，需重新同步对局' : `回合加权 · ${s.samples?.adr ?? 0} 场真值${ref('adr', 0)}`, icon: 'bolt', accent: '#ff9f68' },
-    { label: 'KAST', title: `KAST = 击杀/助攻/存活/被交易回合占比。当前口径：${kastInfo.source}${kastInfo.official ? '（WeGame 官方汇总，非单场推算）' : ''}`, value: fmt(kast, 1), unit: '%', sub: kastNote, icon: 'heart', accent: '#65b7ff' },
+    { label: 'KAST', title: `在回合内的参与率，局内白给次数多会导致该数据降低。当前口径：${kastInfo.source}${kastInfo.official ? '（WeGame 官方汇总，非单场推算）' : ''}`, value: fmt(kast, 1), unit: '%', sub: kastNote, icon: 'heart', accent: '#65b7ff' },
     {
       label: '爆头率', title: '爆头率（精准击败）= 爆头击败÷总击败，只取 WeGame 单场详情真值，缺失不估算',
       value: fmt(s.hs, 1), unit: '%', sub: s.samples?.hs ? `${s.samples.hs} 场 WeGame 真值${ref('hs', 1, '%')}` : 'WeGame 未提供爆头率真值，需重新同步对局',
@@ -1859,6 +1860,17 @@ function bindEvents() {
     const progress = $('#wegameProgress');
     progress.hidden = false;
     progress.textContent = `正在同步赛幕 ${done}/${total} · ${name || ''}`;
+  });
+  // 后台自动续期成功：只更新连接态，不重绘整页，避免打断正在操作的表单。
+  api.onWegameAuthRefreshed?.(({ status }) => {
+    state.data.wegameCredential = { ...(state.data.wegameCredential || {}), ...(status || {}), expired: false };
+    renderDataWegameCard();
+    renderWegameSection();
+  });
+  // 后台续期失败（ct 到期或被别处登录踢掉）：只能重新扫码，立刻把入口露出来。
+  api.onWegameAuthExpired?.(({ message }) => {
+    markWegameExpiredLocally(message || 'WeGame 登录已过期，请重新扫码授权。');
+    notifyWegameExpired();
   });
   api.onDataChanged(setState);
   api.onSettingsChanged((settings) => {

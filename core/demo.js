@@ -104,6 +104,8 @@ function createDemoData(now = Date.now()) {
       adr, kast: Math.round((65 + random() * 18) * 10) / 10,
       hs: Math.round((17 + random() * 16) * 10) / 10,
       rating: Math.round(240 + random() * 220),
+      // 官方经济评分演示值：0-100 量级，胜局略高，仅回合制模式计入统计。
+      economyScore: Math.min(100, Math.round(45 + random() * 40 + (win ? 8 : 0))),
       firstKills: Math.round(random() * 5), plants: Math.round(random() * 3), defuses: Math.round(random() * 2),
       score, roundsWon, roundsLost, duration: Math.round((24 + random() * 18) * 60000),
       sideStats: {
