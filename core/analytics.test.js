@@ -595,3 +595,49 @@ test('weaponsFromEvents aggregates only self kills with known weapon ids', () =>
   assert.equal(A.weaponsFromEvents(events, null, { 'aa-bb': '狂徒' }).length, 0);
   assert.equal(A.weaponsFromEvents(null, 'me', {}).length, 0);
 });
+
+test('repairs WeGame scoreboard hero names from characterId and re-labels teams by self side', () => {
+  const agents = new Map([['uuid-jett', '捷风'], ['uuid-sage', '贤者']]);
+  const board = [
+    { name: '我', isSelf: true, team: '敌方', agent: '未知英雄', agentId: 'uuid-jett', raw: { subject: 'me', teamId: 'Red', characterId: 'uuid-jett' } },
+    { name: '队友', isSelf: false, team: '我方', agent: '未知英雄', agentId: 'uuid-sage', raw: { subject: 'mate', teamId: 'Red', characterId: 'uuid-sage' } },
+    { name: '对手', isSelf: false, team: '敌方', agent: '未知英雄', agentId: 'uuid-jett', raw: { subject: 'rival', teamId: 'Blue', characterId: 'uuid-jett' } },
+  ];
+  const matches = [{ id: 'm1', source: 'WeGame', subject: 'me', agent: '未知英雄', agentId: 'uuid-jett', scoreboard: board }];
+  const out = A.repairWegameScoreboards(matches, agents);
+  assert.equal(out.repaired, 1);
+  const fixed = out.matches[0];
+  assert.equal(fixed.agent, '捷风');
+  assert.deepEqual(fixed.scoreboard.map((p) => p.agent), ['捷风', '贤者', '捷风']);
+  // 本人在红队：红队应标「我方」，蓝队才是「敌方」，原来的 Blue=我方 是反的。
+  assert.deepEqual(fixed.scoreboard.map((p) => p.team), ['我方', '我方', '敌方']);
+  // 幂等：再跑一次不应再有改动。
+  assert.equal(A.repairWegameScoreboards(out.matches, agents).repaired, 0);
+});
+
+test('repair leaves legacy scoreboards with per-player team ids untouched', () => {
+  const agents = new Map([['uuid-jett', '捷风']]);
+  const board = ['a', 'b', 'c'].map((id, i) => ({
+    name: id, isSelf: i === 0, team: id, agent: '未知英雄', agentId: 'uuid-jett', raw: { subject: id, teamId: `team-${id}` },
+  }));
+  const out = A.repairWegameScoreboards([{ id: 'old', source: 'WeGame', subject: 'a', scoreboard: board }], agents);
+  assert.equal(out.matches[0].scoreboard[0].agent, '捷风');
+  // 十人分不出两队时只修名字，队伍保持原值，不瞎标。
+  assert.deepEqual(out.matches[0].scoreboard.map((p) => p.team), ['a', 'b', 'c']);
+});
+
+test('non-WeGame matches are not touched by the scoreboard repair', () => {
+  const board = [{ name: 'x', isSelf: true, team: 'Team A', agent: '未知英雄', agentId: 'uuid-jett', raw: { subject: 'x', teamId: 'A' } }];
+  const out = A.repairWegameScoreboards([{ id: 'd', source: '掌上无畏契约', scoreboard: board }], new Map([['uuid-jett', '捷风']]));
+  assert.equal(out.repaired, 0);
+  assert.equal(out.matches[0].scoreboard[0].agent, '未知英雄');
+});
+
+test('team labels follow the known self team instead of the Blue/Red literal', () => {
+  const players = A.normalizeScoreboard({ data: { players: [
+    { role_name: '我', teamId: 'team-red', is_self: 1, kills: 20, deaths: 10, assists: 5 },
+    { role_name: '队友', teamId: 'team-red', kills: 12, deaths: 14, assists: 6 },
+    { role_name: '对手', teamId: 'team-blue', kills: 9, deaths: 18, assists: 3 },
+  ] } }, { myTeam: 'team-red' });
+  assert.deepEqual(players.map((p) => p.team), ['我方', '我方', '敌方']);
+});

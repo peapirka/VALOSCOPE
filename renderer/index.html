@@ -30,6 +30,7 @@
       <nav class="nav">
         <button class="nav-item active" data-page="overview"><span data-icon="grid"></span><span>总览</span><span class="nav-indicator"></span></button>
         <button class="nav-item" data-page="matches"><span data-icon="crosshair"></span><span>对战记录</span><span class="nav-count" id="navMatchCount">0</span></button>
+        <button class="nav-item" data-page="deep"><span data-icon="bolt"></span><span>深度复盘</span><span class="nav-beta">BETA</span></button>
         <button class="nav-item" data-page="maps"><span data-icon="map"></span><span>地图分析</span></button>
         <button class="nav-item" data-page="agents"><span data-icon="agent"></span><span>英雄分析</span></button>
         <button class="nav-item" data-page="career"><span data-icon="trophy"></span><span>生涯档案</span></button>
@@ -164,6 +165,58 @@
           <div class="section-heading"><div><span class="section-kicker">RANK HISTORY</span><h2>段位记录</h2></div></div>
           <div class="panel table-panel"><div id="careerRankHistory"></div></div>
           <p class="panel-footnote" style="margin-top:14px">只扫 WeGame 一个码：上方「全赛幕生涯」按官方赛幕读汇总真值，下方「生涯总数据 / 分赛幕状态走势 / 分赛幕数据」用同步下来的竞技对局明细，全部同源。WeGame 不提供单场 KAST、每武器爆头率与单场 ADR，这些项显示「—」不估算。</p>
+        </section>
+
+        <section class="page" id="page-deep" hidden>
+          <div class="deep-bar">
+            <div class="filter-group"><span class="filter-icon" data-icon="calendar"></span>
+              <select id="deepScope" aria-label="统计场次"><option value="5">近 5 场竞技</option><option value="10">近 10 场竞技</option><option value="15">近 15 场竞技</option><option value="20" selected>近 20 场竞技</option><option value="30">近 30 场竞技</option><option value="0">全部竞技</option></select>
+            </div>
+            <div class="filter-group"><span class="filter-icon" data-icon="map"></span><select id="deepMapFilter" aria-label="地图筛选"></select></div>
+            <div class="filter-group"><span class="filter-icon" data-icon="agent"></span><select id="deepAgentFilter" aria-label="英雄筛选"></select></div>
+            <button class="button ghost" id="deepExportButton"><span data-icon="download"></span>导出复盘数据</button>
+            <span class="deep-samples" id="deepSamples">—</span>
+          </div>
+
+          <div class="deep-grid">
+            <div class="deep-col">
+              <article class="panel deep-card">
+                <div class="deep-card-head"><div><span class="section-kicker">ENTRY &amp; SIDES</span><h3>首接触与攻守</h3></div><span class="deep-flag" id="deepContactFlag"></span></div>
+                <div id="deepContactBody"></div>
+              </article>
+              <article class="panel deep-card">
+                <div class="deep-card-head"><div><span class="section-kicker">LINEUP</span><h3>阵容与对位</h3></div><span class="deep-flag" id="deepLineupFlag"></span></div>
+                <div id="deepLineupBody"></div>
+              </article>
+            </div>
+            <div class="deep-col">
+              <article class="panel deep-card">
+                <div class="deep-card-head"><div><span class="section-kicker">DEATH PROFILE</span><h3>死因画像</h3></div><span class="deep-flag">推断分类</span></div>
+                <div id="deepDeathBody"></div>
+              </article>
+              <article class="panel deep-card">
+                <div class="deep-card-head"><div><span class="section-kicker">TIER PERCENTILE</span><h3>同段位分位</h3></div><span class="deep-flag" id="deepPeerFlag"></span></div>
+                <div id="deepPeerBody"></div>
+              </article>
+            </div>
+          </div>
+
+          <article class="panel deep-review">
+            <div class="deep-review-head">
+              <div><span class="section-kicker">ROUND REVIEW</span><h3>单场回合复盘</h3><p id="deepReviewMeta">—</p></div>
+              <select id="deepMatchSelect" aria-label="选择对局"></select>
+            </div>
+            <div class="deep-findings" id="deepDiagnosis"></div>
+            <div class="deep-timeline" id="deepTimeline"></div>
+            <div class="deep-deaths" id="deepDeathTable"></div>
+          </article>
+
+          <article class="panel deep-targets">
+            <div class="deep-card-head"><div><span class="section-kicker">NEXT GAME</span><h3>下一场目标</h3></div><span class="deep-flag" id="deepTargetFlag"></span></div>
+            <div id="deepTargetBody"></div>
+          </article>
+
+          <p class="deep-note" id="deepNote"></p>
         </section>
 
         <section class="page" id="page-data" hidden>
@@ -327,6 +380,7 @@
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
   <script src="demo-data.js"></script>
   <script src="../core/analytics.js"></script>
+  <script src="../core/deep.js"></script>
   <script src="report.js"></script>
   <script src="app.js"></script>
 </body>

@@ -437,6 +437,50 @@ function migrateStoredMatches(matches, { source = 'WeGame' } = {}) {
   return { matches: next, migrated };
 }
 
+// 已落盘记分板的两处历史缺陷，一次性补齐（幂等，只修不删）：
+// 1) 英雄列：同步时只写了 characterId（官方 uuid），中文名没落地，全表显示「未知英雄」。
+//    随包 assets/agents.json 里就有 uuid → 中文名，这里按 uuid 翻回来。
+// 2) 队伍列：旧实现把 Blue 硬编码成「我方」，本人落在红队时整张表我方/敌方是反的。
+//    只有十人刚好分成两组时才敢重排——旧格式每条队伍字段互不相同，那种强行标注只会更错。
+function repairWegameScoreboards(matches, agentNames = new Map(), { source = 'WeGame' } = {}) {
+  if (!Array.isArray(matches)) return { matches, repaired: 0 };
+  const nameOf = (id) => (id && agentNames.has(String(id)) ? String(agentNames.get(String(id))) : null);
+  const needsName = (value) => !value || value === '未知英雄';
+  let repaired = 0;
+  for (const match of matches) {
+    if (!match || typeof match !== 'object' || match.source !== source) continue;
+    let changed = false;
+    if (needsName(match.agent) && nameOf(match.agentId)) {
+      match.agent = nameOf(match.agentId);
+      changed = true;
+    }
+    const board = Array.isArray(match.scoreboard) ? match.scoreboard : null;
+    if (!board?.length) {
+      if (changed) repaired += 1;
+      continue;
+    }
+    const teamIdOf = (player) => String(player?.raw?.teamId || '');
+    const teamIds = [...new Set(board.map(teamIdOf).filter(Boolean))];
+    const selfEntry = board.find((player) => player?.isSelf)
+      || board.find((player) => String(player?.raw?.subject || '') === String(match.subject || ''));
+    const selfTeam = selfEntry ? teamIdOf(selfEntry) : '';
+    const twoTeams = teamIds.length === 2 && Boolean(selfTeam);
+    for (const player of board) {
+      if (!player || typeof player !== 'object') continue;
+      if (needsName(player.agent)) {
+        const name = nameOf(player.agentId) || nameOf(player.raw?.characterId);
+        if (name) { player.agent = name; changed = true; }
+      }
+      if (twoTeams) {
+        const next = teamIdOf(player) === selfTeam ? '我方' : '敌方';
+        if (player.team !== next) { player.team = next; changed = true; }
+      }
+    }
+    if (changed) repaired += 1;
+  }
+  return { matches, repaired };
+}
+
 function kd(matches) {
   const kills = matches.reduce((s, m) => s + m.kills, 0);
   const deaths = matches.reduce((s, m) => s + m.deaths, 0);
@@ -1093,6 +1137,9 @@ function normalizePlayer(raw, index, context = {}) {
   let team = rawTeam;
   if (rawTeam) {
     if (context.myTeam && rawTeam.toLowerCase() === String(context.myTeam).toLowerCase()) team = '我方';
+    // 已知本人队伍时，凡不是本人队伍的一律算敌方。原来只认 Blue/Red 两种字面量，
+    // 碰到 WeGame 的 uuid 队伍 ID 或本人在红队，就会把整张表标反。
+    else if (context.myTeam) team = '敌方';
     else if (/blue/i.test(rawTeam) && context.myTeam !== 'Red') team = '我方';
     else if (/red/i.test(rawTeam)) team = '敌方';
   }
@@ -1106,15 +1153,18 @@ function normalizePlayer(raw, index, context = {}) {
   // 掌瓦记分板把英雄放在 used_agent 里；同时兼容 hero/agent 及字段名未知的情况。
   const heroObj = [raw.used_agent, raw.hero, raw.agent, raw.hero_info, raw.character]
     .find((value) => value && typeof value === 'object' && !Array.isArray(value)) || {};
-  const agent = firstString(heroObj, ['name', 'hero_name', 'heroName', 'agent_name', 'displayName'], null)
-    || firstString(raw, ['hero_name', 'heroName', 'agent_name', 'agentName', 'character_name'], null)
-    || (typeof raw.hero === 'string' ? raw.hero : null)
-    || (typeof raw.agent === 'string' ? raw.agent : null)
-    || asText(semanticFind(fields, KEY_HERO, (v) => typeof v === 'string' && v.length >= 1 && v.length <= 24 && !IMAGE_RE.test(v)))
-    || '未知英雄';
+  // 先取英雄 id：语义扫描 KEY_HERO 会把 characterId 这类 id 也命中，
+  // 拿 id 当名字会让英雄列显示一串 uuid（WeGame 的 characterId 就是官方 uuid）。
   const agentId = firstString(heroObj, ['id', 'uuid', 'hero_id', 'agentId'], null)
     || firstString(raw, ['hero_id', 'agentId', 'characterId', 'uuid'], null)
     || asText(semanticFind(fields, /(hero_id|agent_id|character_id|role_hero_id)/i, (v) => typeof v !== 'object'));
+  const agent = firstString(heroObj, ['name', 'hero_name', 'heroName', 'agent_name', 'displayName'], null)
+    || firstString(raw, ['hero_name', 'heroName', 'agent_name', 'agentName', 'character_name'], null)
+    || (typeof raw.hero === 'string' ? raw.hero : null)
+    || (typeof raw.agent === 'string' && raw.agent !== agentId ? raw.agent : null)
+    || asText(semanticFind(fields, KEY_HERO, (v) => typeof v === 'string' && v.length >= 1 && v.length <= 24
+      && !IMAGE_RE.test(v) && v !== agentId && v !== raw.characterId))
+    || '未知英雄';
 
   // 英雄头像优先取 used_agent.avatar（headicon 大头图），icon 为半身图兜底。
   const avatar = asUrl(firstString(heroObj, ['avatar', 'icon', 'displayIcon', 'image'], null))
@@ -1214,7 +1264,9 @@ function normalizeScoreboard(raw, context = {}) {
     seen.add(key);
     unique.push(player);
   }
-  const myTeam = firstString(payload?.detail || {}, ['my_team', 'team'], null);
+  // 载荷里带 my_team 时以它为准；否则用调用方给的上下文。原来这里无条件覆盖，
+  // 传进来的 context.myTeam 会被 null 抹掉，导致按本人队伍标阵营永远不生效。
+  const myTeam = firstString(payload?.detail || {}, ['my_team', 'team'], null) || context.myTeam || null;
   const players = unique.map((player, index) => normalizePlayer(player, index, {
     ...context,
     myTeam,
@@ -1782,7 +1834,8 @@ function recentPositionModel(matches, options = {}) {
 }
 
 const analytics = {
-  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, migrateStoredMatches,
+  num, normalizeOutcome, normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer,
+  migrateStoredMatches, repairWegameScoreboards,
   summarize, breakdown, breakdownBy, mapAgentBreakdown,
   filterMatches, timeline, kd, kda, winRate, formatDate, relativeDate,
   competitiveOnly, sampleCounts, sideWinRates, sideSplit, firstKillSummary, weaponSummary, weaponsFromEvents,

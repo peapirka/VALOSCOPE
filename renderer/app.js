@@ -36,6 +36,7 @@ const ICONS = {
 const PAGE_META = {
   overview: ['PERFORMANCE OVERVIEW', '战绩总览', '把每一局，变成下一步变强的线索。'],
   matches: ['MATCH HISTORY', '对战记录', '每一场的胜负、枪感与成长，都留在这里。'],
+  deep: ['DEEP REVIEW', '深度复盘', '这局怎么输的、死在谁手上，逐回合给你答案。'],
   maps: ['MAP ANALYTICS', '地图分析', '找到你的主场，也找到最需要练的那张图。'],
   agents: ['AGENT ANALYTICS', '英雄分析', '用数据看清，谁才是你的本命英雄。'],
   career: ['CAREER ARCHIVE', '生涯档案', '所有赛季、所有段位，都留在这份档案里。'],
@@ -52,6 +53,8 @@ const state = {
   assets: { maps: [], agents: [], ranks: [] },
   filters: { days: 180, mode: 'all', season: 'all', map: 'all', agent: 'all', outcome: 'all', query: '' },
   page: 'overview',
+  // 深度复盘页的独立筛选（不复用顶部时间筛选：这里按场次，不按天数）
+  deep: { scope: 20, map: 'all', agent: 'all', matchId: null },
   chartMetric: 'acs',
   careerTrendMetric: 'acs',
   matchPage: 1,
@@ -114,7 +117,13 @@ function createPreviewApi() {
     wegameSyncBattles: async () => { throw new Error('浏览器预览模式无法同步对局明细，请使用桌面版。'); },
     getScoreboard: async (matchId) => {
       const m = (preview.data.matches || []).find((x) => x.id === matchId);
-      return { matchId, players: [], weapons: m?.weapons || [], message: '浏览器预览模式不加载其他玩家战绩。' };
+      // 同步时已落盘的十人记分板直接给预览用，浏览器预览不再是一张空表；
+      // 没有落盘记录时仍然如实说明「不加载其他玩家战绩」，不编数据。
+      const players = Array.isArray(m?.scoreboard) ? m.scoreboard : [];
+      return {
+        matchId, players, weapons: m?.weapons || [], local: players.length > 0,
+        message: players.length ? '' : '浏览器预览模式不加载其他玩家战绩。',
+      };
     },
     getRounds: async (matchId) => {
       const m = (preview.data.matches || []).find((x) => x.id === matchId);
@@ -122,6 +131,7 @@ function createPreviewApi() {
     },
     importData: async () => { throw new Error('浏览器预览模式无法读取文件，请使用桌面版。'); },
     exportData: async () => { throw new Error('浏览器预览模式无法导出文件，请使用桌面版。'); },
+    exportDeep: async () => { throw new Error('浏览器预览模式无法导出文件，请使用桌面版。'); },
     exportReport: async () => { throw new Error('浏览器预览模式无法生成报告，请使用桌面版。'); },
     minimize: () => {}, maximize: () => {}, close: () => {},
     onWegameQrCreated: noopEvent, onWegameQrStatus: noopEvent, onWegameSyncProgress: noopEvent,
@@ -271,6 +281,7 @@ function renderAll() {
   renderFilterOptions();
   renderOverview();
   renderMatches();
+  renderDeep();
   renderMaps();
   renderAgents();
   renderCareer();
@@ -1206,6 +1217,494 @@ async function downloadUpdate() {
   }
 }
 
+// ===== 深度复盘（BETA）=====
+// 页面只做取数与渲染，所有判定在 core/deep.js 里（纯函数、有单测）。
+// 明确不渲染的区块：买枪/经济装备拆分、包点与出生点归属、逐场 KAST 真值——
+// 接口没有这些字段，宁可空着也不编。
+
+function deepState() {
+  if (!state.deep) state.deep = { scope: 20, map: 'all', agent: 'all', matchId: null };
+  return state.deep;
+}
+
+function deepLib() {
+  const lib = window.ValoDeep;
+  if (!lib) throw new Error('深度复盘模块未加载，请重启应用。');
+  return lib;
+}
+
+function deepLookups() {
+  const agents = state.assets.agents || [];
+  const byUuid = new Map();
+  for (const a of agents) byUuid.set(String(a.uuid || '').toLowerCase(), a);
+  const weapons = state.assets.weapons || {};
+  const weaponMap = new Map();
+  Object.keys(weapons).forEach((key) => weaponMap.set(String(key).toLowerCase(), weapons[key]));
+  return {
+    agentOf: (id) => {
+      const hit = byUuid.get(String(id || '').toLowerCase());
+      return hit ? hit.displayName : null;
+    },
+    roleOf: (name) => {
+      const hit = agents.find((a) => a.displayName === name);
+      return hit && hit.role ? hit.role.displayName : null;
+    },
+    weaponOf: (id) => {
+      const key = String(id || '').toLowerCase();
+      if (weaponMap.has(key)) return weaponMap.get(key);
+      return key === 'ultimate' ? '终极技能' : null;
+    },
+  };
+}
+
+function deepCompetitive() {
+  return (state.data.matches || []).filter((m) => m.mode === 'competitive');
+}
+
+function deepMatches() {
+  const f = deepState();
+  let rows = deepCompetitive();
+  if (f.map !== 'all') rows = rows.filter((m) => m.map === f.map);
+  if (f.agent !== 'all') rows = rows.filter((m) => m.agent === f.agent);
+  if (f.scope > 0) rows = rows.slice(0, f.scope);
+  return rows;
+}
+
+function deepOptions() {
+  const rows = deepMatches();
+  return {
+    ...deepLookups(),
+    subject: state.data.profile?.subject || rows[0]?.subject || '',
+    tier: state.data.profile?.rankTier ?? rows[0]?.tier ?? null,
+  };
+}
+
+const DEEP_RESULT_LABELS = {
+  Eliminated: '团灭',
+  'Bomb defused': '拆包',
+  'Bomb detonated': '下包',
+  'Round timer expired': '时间到',
+};
+
+const DEEP_TAG_LABELS = {
+  pistol: '手枪局',
+  teamFirstKill: '首杀（队）',
+  firstKillSelf: '本人首杀',
+  firstDeathSelf: '本人首死',
+  advantageLost: '人数领先被翻',
+  comeback: '落后翻盘',
+  clutch: '残局拿下',
+  thrown: '被残局翻',
+};
+
+function renderDeepFilters() {
+  const f = deepState();
+  const rows = deepCompetitive();
+  const maps = [...new Set(rows.map((m) => m.map).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh'));
+  const agents = [...new Set(rows.map((m) => m.agent).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh'));
+  const mapSelect = $('#deepMapFilter');
+  const agentSelect = $('#deepAgentFilter');
+  if (mapSelect) {
+    mapSelect.innerHTML = `<option value="all">全部地图</option>${maps.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}`;
+    mapSelect.value = maps.includes(f.map) ? f.map : 'all';
+    f.map = mapSelect.value;
+  }
+  if (agentSelect) {
+    agentSelect.innerHTML = `<option value="all">全部英雄</option>${agents.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}`;
+    agentSelect.value = agents.includes(f.agent) ? f.agent : 'all';
+    f.agent = agentSelect.value;
+  }
+  const scope = $('#deepScope');
+  if (scope) scope.value = String(f.scope);
+}
+
+function deepBar(value, max, tone = 'cyan') {
+  const span = Number(max) > 0 ? Math.max(0, Math.min(100, (Number(value) / Number(max)) * 100)) : 0;
+  return `<span class="deep-meter"><i class="deep-meter-${tone}" style="width:${span.toFixed(1)}%"></i></span>`;
+}
+
+function deepRow(label, value, max, note = '', tone = 'cyan') {
+  return `<div class="deep-row"><span class="deep-row-label">${esc(label)}</span>${deepBar(value, max, tone)}<b>${esc(value)}</b><span class="deep-row-note">${esc(note)}</span></div>`;
+}
+
+function renderDeepContact(view) {
+  const body = $('#deepContactBody');
+  if (!body) return;
+  const fc = view.firstContact;
+  const sides = view.sides;
+  if (!view.samples.rounds) {
+    body.innerHTML = `<p class="deep-empty">还没有逐回合数据。竞技对局同步成功后会带上逐回合攻守与击杀事件。</p>`;
+    return;
+  }
+  const pct = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${v.toFixed(1)}%` : '—');
+  const num1 = (v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '—');
+  body.innerHTML = `
+    <div class="deep-kpis">
+      <div class="deep-kpi"><span>首杀率</span><b>${pct(fc.fkRate)}</b><i>${fc.fk} 次 / ${fc.rounds} 回合</i></div>
+      <div class="deep-kpi"><span>首死率</span><b>${pct(fc.fdRate)}</b><i>${fc.fd} 次首死</i></div>
+      <div class="deep-kpi"><span>首杀差</span><b class="${fc.diff >= 0 ? 'up' : 'down'}">${fc.diff >= 0 ? '+' : ''}${fc.diff}</b><i>首杀 − 首死</i></div>
+      <div class="deep-kpi"><span>首杀后胜率</span><b>${pct(fc.winAfterFk)}</b><i>${fc.fkSamples} 个首杀回合</i></div>
+    </div>
+    <div class="deep-sides">
+      <div class="deep-side-col">
+        <h4>进攻 <span>${sides.attack.rounds} 回合</span></h4>
+        <div class="deep-side-line"><b>${pct(sides.attack.winRate)}</b><span>胜率</span></div>
+        <div class="deep-side-line"><b>${num1(sides.attack.kpr)}</b><span>每回合击杀</span></div>
+        <div class="deep-side-line"><b>${num1(sides.attack.adr)}</b><span>ADR</span></div>
+        <div class="deep-side-line"><b>${pct(sides.attack.fdRate)}</b><span>首死率</span></div>
+      </div>
+      <div class="deep-side-col">
+        <h4>防守 <span>${sides.defense.rounds} 回合</span></h4>
+        <div class="deep-side-line"><b>${pct(sides.defense.winRate)}</b><span>胜率</span></div>
+        <div class="deep-side-line"><b>${num1(sides.defense.kpr)}</b><span>每回合击杀</span></div>
+        <div class="deep-side-line"><b>${num1(sides.defense.adr)}</b><span>ADR</span></div>
+        <div class="deep-side-line"><b>${pct(sides.defense.fdRate)}</b><span>首死率</span></div>
+      </div>
+    </div>`;
+  const flag = $('#deepContactFlag');
+  if (flag) flag.textContent = `${view.samples.matches} 场 / ${view.samples.rounds} 回合`;
+}
+
+function renderDeepDeaths(view) {
+  const body = $('#deepDeathBody');
+  if (!body) return;
+  const deaths = view.deaths;
+  if (!deaths.total) {
+    body.innerHTML = `<p class="deep-empty">还没有击杀事件，无法做死因分析。</p>`;
+    return;
+  }
+  const types = deaths.byType.filter((t) => t.count > 0);
+  const typeTones = { traded: 'good', duel: 'red', refrag: 'warn', wasted: 'red', unknown: 'muted' };
+  const typeRows = types.map((t) => `<div class="deep-row">
+      <span class="deep-row-label tone-${typeTones[t.key] || 'muted'}" title="${esc(t.hint || t.label)}">${esc(t.label)}</span>
+      ${deepBar(t.share || 0, 100, typeTones[t.key] === 'good' ? 'green' : t.key === 'refrag' ? 'gold' : 'red')}
+      <b>${t.count}</b><span class="deep-row-note">${t.share === null ? '—' : `${t.share.toFixed(1)}%`}</span>
+    </div>`).join('');
+  const weaponRows = deaths.byWeapon.slice(0, 5).map((w) => deepRow(w.name, w.count, deaths.byWeapon[0].count, `${(w.share || 0).toFixed(1)}%`, 'red')).join('');
+  const oppRows = deaths.byOpponent.slice(0, 5).map((o) => deepRow(o.agent, o.count, deaths.byOpponent[0].count, `${(o.share || 0).toFixed(1)}%`, 'gold')).join('');
+  const phaseRows = deaths.byPhase.map((p) => deepRow(p.label, p.count, deaths.total, `${(p.share || 0).toFixed(1)}%`, 'cyan')).join('');
+  body.innerHTML = `
+    <div class="deep-block">
+      <h4>四类死亡 <span>${deaths.total} 次阵亡 · Trade ${deaths.tradeRate === null ? '—' : `${deaths.tradeRate.toFixed(1)}%`}</span></h4>
+      ${typeRows || '<p class="deep-empty">缺少队伍信息，无法分类。</p>'}
+      <p class="deep-hint">分类是启发式规则：先看是否被队友换掉，再看是否已是最后一人，最后才按首死距离判定。</p>
+    </div>
+    <div class="deep-block-pair">
+      <div class="deep-block"><h4>被什么打死</h4>${weaponRows}</div>
+      <div class="deep-block"><h4>死在谁手上</h4>${oppRows}</div>
+    </div>
+    <div class="deep-block"><h4>死亡阶段</h4>${phaseRows}</div>`;
+}
+
+function renderDeepLineup(view) {
+  const body = $('#deepLineupBody');
+  if (!body) return;
+  const lineup = view.lineup;
+  if (!lineup.roles.length) {
+    body.innerHTML = `<p class="deep-empty">还没有阵容数据。</p>`;
+    return;
+  }
+  const roleRows = lineup.roles.map((r) => deepRow(r.role, r.count, Math.max(1, lineup.roles[0].count), `${Math.round(r.winRate)}% 胜率`, 'cyan')).join('');
+  const compRows = lineup.comps.length
+    ? lineup.comps.map((c) => `<div class="deep-comp"><span>${esc(c.key)}</span><b>${c.count} 场</b><i>${Math.round(c.winRate)}%</i></div>`).join('')
+    : '<p class="deep-hint">没有重复出现过的阵容组合（每场阵容都不同），组合胜率暂无可比样本。</p>';
+  const enemyRows = lineup.enemies.slice(0, 6).map((e) => deepRow(e.agent, e.count, lineup.enemies[0].count, `${Math.round(e.winRate)}% 胜率`, 'gold')).join('');
+  body.innerHTML = `
+    <div class="deep-block"><h4>我打的位置 <span>每个位置几场、赢几场</span></h4>${roleRows}</div>
+    <div class="deep-block"><h4>固定阵容 <span>至少 2 场</span></h4>${compRows}</div>
+    <div class="deep-block"><h4>对面选什么英雄</h4>${enemyRows}</div>`;
+  const flag = $('#deepLineupFlag');
+  if (flag) flag.textContent = view.tierLabel || '';
+}
+
+function renderDeepPeer(view) {
+  const body = $('#deepPeerBody');
+  if (!body) return;
+  const peer = view.peer;
+  const rows = peer.items.map((item) => {
+    const value = item.value === null ? '—' : item.unit === '%' ? `${item.value.toFixed(1)}%` : item.value.toFixed(2);
+    const pctText = item.percentile === null ? '样本不足' : `超过 ${Math.round(item.percentile)}%`;
+    return `<div class="deep-peer-row">
+        <span class="deep-peer-label">${esc(item.label)}</span>
+        <b>${value}</b>
+        ${deepBar(item.percentile || 0, 100, 'cyan')}
+        <span class="deep-peer-rank">${pctText}</span>
+      </div>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="deep-peer-head"><b>${esc(peer.tierLabel)}</b><span>样本池 ${peer.poolRows} 行 · 你自己 ${peer.ownRows} 行</span></div>
+    ${rows}
+    <p class="deep-hint">样本来自你实际匹配到的十人数据，按段位分组，不是官方全服百分位；样本少于 5 行不给百分位。</p>`;
+  const flag = $('#deepPeerFlag');
+  if (flag) flag.textContent = `${peer.tierLabel}`;
+}
+
+function renderDeepReview() {
+  const lib = deepLib();
+  const rows = deepMatches();
+  const opts = deepOptions();
+  const select = $('#deepMatchSelect');
+  const meta = $('#deepReviewMeta');
+  const diagnosis = $('#deepDiagnosis');
+  const timeline = $('#deepTimeline');
+  const deathTable = $('#deepDeathTable');
+  if (!select || !meta || !diagnosis || !timeline || !deathTable) return;
+
+  if (!rows.length) {
+    select.innerHTML = '<option>暂无竞技对局</option>';
+    meta.textContent = '—';
+    diagnosis.innerHTML = '';
+    timeline.innerHTML = '<p class="deep-empty">没有可复盘的竞技对局。</p>';
+    deathTable.innerHTML = '';
+    return;
+  }
+
+  const f = deepState();
+  if (!rows.some((m) => m.id === f.matchId)) f.matchId = rows[0].id;
+  const current = rows.find((m) => m.id === f.matchId) || rows[0];
+  select.innerHTML = rows.map((m) => {
+    const score = `${m.roundsWon ?? '-'}:${m.roundsLost ?? '-'}`;
+    const label = `${m.map || '未知地图'} · ${m.agent || '英雄未知'} · ${score} · ${(m.startedAt || '').slice(5, 10)}`;
+    return `<option value="${esc(m.id)}"${m.id === current.id ? ' selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+
+  const won = String(current.outcome || '').toLowerCase() === 'win';
+  meta.textContent = `${current.map || '未知地图'} · ${current.agent || '英雄未知'} · ${current.roundsWon ?? '-'}:${current.roundsLost ?? '-'} ${won ? '胜利' : '失利'} · ${current.duration ? `${Math.round(Number(current.duration) / 60)} 分钟` : '时长未知'}`;
+
+  const tl = lib.buildTimeline(current, opts);
+  const diag = lib.diagnose(current, tl);
+  diagnosis.innerHTML = `<h4>${esc(diag.headline)}</h4>${diag.findings.map((item) => `
+      <div class="deep-finding tone-${item.tone}">
+        <div class="deep-finding-head"><strong>${esc(item.title)}</strong>${item.rounds.length ? `<span class="deep-finding-rounds">${item.rounds.map((r) => `<button class="deep-round-chip" data-jump-round="${r}">R${r}</button>`).join('')}</span>` : ''}</div>
+        <p>${esc(item.text)}</p>
+      </div>`).join('')}`;
+
+  timeline.innerHTML = tl.rounds.map((round) => {
+    const tags = round.tags.filter((t) => t !== 'pistol' || round.tags.includes('pistol'))
+      .map((t) => `<span class="deep-tag tag-${t}">${DEEP_TAG_LABELS[t] || t}</span>`).join('');
+    const alive = round.endedOurs === null ? '' : `<span class="deep-alive">${round.endedOurs} : ${round.endedTheirs}</span>`;
+    return `<div class="deep-round ${round.win ? 'win' : 'loss'}" data-round="${round.round}">
+        <div class="deep-round-top"><b>R${round.round}</b><span class="deep-round-side">${round.side === 'attack' ? '进攻' : '防守'}</span><span class="deep-round-result">${esc(DEEP_RESULT_LABELS[round.result] || round.result || '—')}</span>${alive}</div>
+        <div class="deep-round-tags">${tags}</div>
+      </div>`;
+  }).join('');
+
+  const deaths = lib.deathProfile(current, opts);
+  deathTable.innerHTML = deaths.deaths.length ? `<h4>本场阵亡明细 <span>${deaths.total} 次</span></h4>
+      <div class="deep-death-table">
+        <div class="deep-death-row head"><span>回合</span><span>武器</span><span>距离</span><span>凶手</span><span>分类</span></div>
+        ${deaths.deaths.map((d) => `<div class="deep-death-row">
+          <span>R${d.round}</span><span>${esc(d.weapon || '未知')}</span><span>${esc(d.range)}</span>
+          <span>${esc(d.killerAgent || d.killer || '—')}</span>
+          <span class="tone-${d.type === 'traded' ? 'good' : d.type === 'refrag' ? 'warn' : d.type === 'unknown' ? 'muted' : 'bad'}">${esc(lib.deathTypeLabel(d.type))}${d.tradeDelay !== null && d.traded ? ` · ${d.tradeDelay}s` : ''}</span>
+        </div>`).join('')}
+      </div>` : '<p class="deep-empty">这场没有击杀事件明细。</p>';
+}
+
+function deepSavedTargets() {
+  const list = state.data.settings?.deepTargets;
+  return Array.isArray(list) ? list.filter((t) => t && t.key) : [];
+}
+
+async function saveDeepTargets(next) {
+  try {
+    const settings = await api.saveSettings({ deepTargets: next });
+    state.data.settings = { ...(state.data.settings || {}), ...settings };
+    renderDeep();
+    toast('目标已保存。');
+  } catch (error) {
+    toast(error.message || '目标保存失败。', 'error');
+  }
+}
+
+function renderDeepTargets(view) {
+  const body = $('#deepTargetBody');
+  if (!body) return;
+  const lib = deepLib();
+  const rows = deepMatches();
+  const opts = deepOptions();
+  const saved = deepSavedTargets();
+  const evaluated = lib.evaluateTargets(saved, rows, opts);
+  const suggestions = view.targets || [];
+  const savedKeys = new Set(saved.map((t) => t.key));
+
+  const statusText = { reached: '已达标', improving: '在改善', behind: '未见改善', pending: '样本不足' };
+  const tracked = evaluated.length ? evaluated.map((t) => `
+      <div class="deep-target-row status-${t.status}">
+        <div class="deep-target-main"><strong>${esc(t.label)}</strong><span>${t.base === null ? '—' : t.base} → 目标 ${t.goal}${esc(t.unit || '')}</span></div>
+        <div class="deep-target-now">当前 <b>${t.current === null ? '—' : t.current}${esc(t.unit || '')}</b></div>
+        <div class="deep-target-status">${statusText[t.status] || t.status}</div>
+        <button class="text-button" data-remove-target="${esc(t.key)}">移除</button>
+      </div>`).join('') : '<p class="deep-hint">还没有设定目标。点下面的建议右侧「设为目标」，下一场打完就能看到是否改善。</p>';
+
+  const suggestionRows = suggestions.map((t) => `
+      <div class="deep-suggest-row">
+        <div><strong>${esc(t.label)}</strong><span>${t.current}${esc(t.unit || '')} → ${t.goal}${esc(t.unit || '')}</span></div>
+        <p>${esc(t.why)}</p>
+        <button class="button ghost" data-add-target="${esc(t.key)}"${savedKeys.has(t.key) ? ' disabled' : ''}>${savedKeys.has(t.key) ? '已设定' : '设为目标'}</button>
+      </div>`).join('');
+
+  body.innerHTML = `
+    <div class="deep-target-tracked">${tracked}</div>
+    <h4 class="deep-target-sub">系统建议 <span>依据当前 ${view.samples.matches} 场竞技</span></h4>
+    ${suggestionRows || '<p class="deep-hint">当前数据没有触发任何建议阈值，说明各项指标都在合理区间。</p>'}`;
+
+  const flag = $('#deepTargetFlag');
+  if (flag) flag.textContent = saved.length ? `已跟踪 ${saved.length} 个` : '未设定';
+}
+
+function renderDeepNote(view) {
+  const note = $('#deepNote');
+  if (!note) return;
+  note.innerHTML = `口径说明：<b>回合与击杀</b>来自 WeGame 逐回合接口，<code>gametime</code> 是整场累计毫秒，所以「死亡阶段」写成「首杀后 X 秒」而不是回合第几秒；`
+    + `<b>首杀/首死/Trade</b> 全部从击杀事件派生，与报告里的 RPI 同一口径；`
+    + `<b>四类死亡</b>与<b>翻盘判定</b>是启发式规则（可点回具体回合核对），不是官方标注；`
+    + `<b>同段位分位</b>用的是你打过的对局里的十人样本（当前池 ${view.peer.poolRows} 行），不是官方全服百分位；`
+    + `接口没有<b>买枪与经济状态</b>、<b>包点与出生点归属</b>、<b>单场 KAST 真值</b>，所以这三项不做，也不估算。`;
+}
+
+function renderDeep() {
+  if (state.page !== 'deep' && !$('#page-deep')) return;
+  try {
+    const lib = deepLib();
+    renderDeepFilters();
+    const rows = deepMatches();
+    const opts = deepOptions();
+    const view = lib.analyze(rows, opts);
+    const samples = $('#deepSamples');
+    if (samples) {
+      samples.textContent = rows.length
+        ? `${rows.length} 场 · ${view.samples.rounds} 回合 · ${view.tierLabel}`
+        : '暂无竞技对局';
+    }
+    renderDeepContact(view);
+    renderDeepDeaths(view);
+    renderDeepLineup(view);
+    renderDeepPeer(view);
+    renderDeepReview();
+    renderDeepTargets(view);
+    renderDeepNote(view);
+    hydrateIcons($('#page-deep') || document);
+  } catch (error) {
+    const body = $('#deepDiagnosis');
+    if (body) body.innerHTML = `<p class="deep-empty">深度复盘渲染失败：${esc(error.message || error)}</p>`;
+  }
+}
+
+async function exportDeepData() {
+  try {
+    const lib = deepLib();
+    const rows = deepMatches();
+    if (!rows.length) { toast('还没有竞技对局可导出。', 'error'); return; }
+    const opts = deepOptions();
+    const view = lib.analyze(rows, opts);
+    const payload = {
+      app: 'VALOSCOPE',
+      kind: 'deep-analysis',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      scope: { ...deepState() },
+      analysis: view,
+      targets: lib.evaluateTargets(deepSavedTargets(), rows, opts),
+      matches: rows.map((m) => ({
+        id: m.id,
+        map: m.map,
+        agent: m.agent,
+        outcome: m.outcome,
+        roundsWon: m.roundsWon,
+        roundsLost: m.roundsLost,
+        roundLog: m.roundLog || [],
+        killEvents: m.killEvents || [],
+        scoreboard: m.scoreboard || [],
+      })),
+      limitations: [
+        '接口未提供买枪与经济状态，因此没有 ECO / 半起 / 长枪局的拆分',
+        '接口未提供包点与出生点归属，战术统计按地图区域与坐标做',
+        '单场 KAST 字段恒为 0，属占位值，不用于逐场分析',
+        '四类死亡与翻盘判定为启发式规则，可由 roundLog 复核',
+      ],
+    };
+    const result = await api.exportDeep(payload);
+    if (!result.canceled) toast(`已导出 ${rows.length} 场复盘数据。`);
+  } catch (error) {
+    toast(error.message || '导出失败。', 'error');
+  }
+}
+
+function bindDeepEvents() {
+  const scope = $('#deepScope');
+  if (scope) {
+    scope.addEventListener('change', () => {
+      deepState().scope = Number(scope.value) || 0;
+      deepState().matchId = null;
+      renderDeep();
+    });
+  }
+  const mapSelect = $('#deepMapFilter');
+  if (mapSelect) {
+    mapSelect.addEventListener('change', () => {
+      deepState().map = mapSelect.value;
+      deepState().matchId = null;
+      renderDeep();
+    });
+  }
+  const agentSelect = $('#deepAgentFilter');
+  if (agentSelect) {
+    agentSelect.addEventListener('change', () => {
+      deepState().agent = agentSelect.value;
+      deepState().matchId = null;
+      renderDeep();
+    });
+  }
+  const matchSelect = $('#deepMatchSelect');
+  if (matchSelect) {
+    matchSelect.addEventListener('change', () => {
+      deepState().matchId = matchSelect.value;
+      renderDeepReview();
+    });
+  }
+  const exportButton = $('#deepExportButton');
+  if (exportButton) exportButton.addEventListener('click', exportDeepData);
+
+  const page = $('#page-deep');
+  if (!page) return;
+  page.addEventListener('click', async (event) => {
+    const jump = event.target.closest('[data-jump-round]');
+    if (jump) {
+      const round = jump.getAttribute('data-jump-round');
+      $$('.deep-round', page).forEach((el) => el.classList.toggle('active', el.getAttribute('data-round') === round));
+      const target = $(`.deep-round[data-round="${round}"]`, page);
+      if (target) target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
+    const add = event.target.closest('[data-add-target]');
+    if (add) {
+      const key = add.getAttribute('data-add-target');
+      const lib = deepLib();
+      const view = lib.analyze(deepMatches(), deepOptions());
+      const suggestion = (view.targets || []).find((t) => t.key === key);
+      if (!suggestion) return;
+      const next = deepSavedTargets().filter((t) => t.key !== key);
+      next.push({
+        key: suggestion.key,
+        label: suggestion.label,
+        unit: suggestion.unit,
+        base: suggestion.current,
+        goal: suggestion.goal,
+        direction: suggestion.direction,
+        createdAt: Date.now(),
+      });
+      await saveDeepTargets(next);
+      return;
+    }
+    const remove = event.target.closest('[data-remove-target]');
+    if (remove) {
+      const key = remove.getAttribute('data-remove-target');
+      await saveDeepTargets(deepSavedTargets().filter((t) => t.key !== key));
+    }
+  });
+}
+
 function switchPage(page) {
   if (!PAGE_META[page]) return;
   state.page = page;
@@ -1222,6 +1721,7 @@ function switchPage(page) {
   if (activePage && !state.data.settings?.reduceMotion) requestAnimationFrame(() => activePage.classList.add('page-enter'));
   if (page === 'overview') renderOverview();
   if (page === 'matches') renderMatches();
+  if (page === 'deep') renderDeep();
   if (page === 'maps') renderMaps();
   if (page === 'agents') renderAgents();
   if (page === 'career') renderCareer();
@@ -1233,7 +1733,7 @@ function switchPage(page) {
   const topSync = $('#syncButton');
   if (topSync) topSync.hidden = page === 'career';
   const bar = $('#filterBar');
-  if (bar) bar.hidden = page === 'data' || page === 'career' || page === 'about' || !state.data.matches.length;
+  if (bar) bar.hidden = page === 'data' || page === 'career' || page === 'about' || page === 'deep' || !state.data.matches.length;
   $('.main').scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -1770,6 +2270,7 @@ function bindEvents() {
   $('#importButton').addEventListener('click', importData);
   $('#dataImportButton').addEventListener('click', importData);
   $('#exportButton').addEventListener('click', exportData);
+  bindDeepEvents();
   $('#reportPdfButton')?.addEventListener('click', () => exportReport('pdf'));
   $('#reportImageButton')?.addEventListener('click', () => exportReport('image'));
   $('#reportRange')?.addEventListener('change', updateReportStat);

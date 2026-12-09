@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld('valoscope', {
   getRounds: (matchId) => invoke('match:rounds', matchId),
   importData: () => invoke('data:import'),
   exportData: () => invoke('data:export'),
+  exportDeep: (payload) => invoke('deep:export', payload),
   exportReport: (options) => invoke('report:export', options),
   minimize: () => invoke('window:minimize'),
   maximize: () => invoke('window:maximize'),

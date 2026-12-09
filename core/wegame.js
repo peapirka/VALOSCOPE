@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizePlayer } = require('./analytics');
+
 // WeGame（tgp_ticket）授权与生涯赛幕接口。
 // 与掌瓦 mval 是两套独立登录态：掌瓦扫码只覆盖近 2 个月对战列表；
 // WeGame 网页登录才能按官方赛幕 UUID 拉到全生涯每个赛幕的汇总真值。
@@ -916,6 +918,63 @@ function eventCoords(event) {
   return { kill, death, deathApprox: !hasVictim && Boolean(kill) };
 }
 
+// 把 WeGame GetBattleDetail 的十人真值规整成记分板展示结构。
+// totalHeadshots/totalBodyshots/totalLegshots/totalDamage/firstKillCount/plantCount/
+// defuseCount/clutchCount 都是接口真值；kast 字段实测恒为 0 占位，留空不伪装。
+function scoreboardFromDetail(players, match, subject, agentNames = new Map()) {
+  const rows = players || [];
+  // WeGame 的 teamId 是队伍 ID（uuid 或 Blue/Red 两种都有）。本人那一行就是「我方」，
+  // 只有十人正好分成两组时才敢这么标；旧格式每行队伍字段各不相同，强行标会全变敌方。
+  const teamIds = [...new Set(rows.map((p) => String(p.teamId || '')).filter(Boolean))];
+  const selfRow = rows.find((p) => String(p.subject || '') === String(subject || ''));
+  const selfTeam = teamIds.length === 2 ? String(selfRow?.teamId || '') : null;
+  return rows.map((p, index) => {
+    const rounds = Number(p.statsRoundsPlayed) || Number(match.roundsWon || 0) + Number(match.roundsLost || 0) || 0;
+    const damage = Number(p.totalDamage);
+    const headshots = Number(p.totalHeadshots);
+    const bodyshots = Number(p.totalBodyshots);
+    const legshots = Number(p.totalLegshots);
+    const hits = (Number.isFinite(headshots) ? headshots : 0)
+      + (Number.isFinite(bodyshots) ? bodyshots : 0)
+      + (Number.isFinite(legshots) ? legshots : 0);
+    // 表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS）；
+    // ACS = 经典平均战斗分，按同场真值派生，两者不再共用同一个数。
+    const rating = Number(p.performanceScore) > 0
+      ? Number(p.performanceScore)
+      : Number(p.statsScore) > 0 && rounds > 0 ? Number(p.statsScore) / rounds : null;
+    const killBonus = Number(p.statsKills) || 0;
+    const assistBonus = Number(p.statsAssists) || 0;
+    const multiExtra = Number(p.tripleKillCount || 0) + 2 * Number(p.quadraKillCount || 0)
+      + 3 * Number(p.pentaKillCount || 0) + 4 * Number(p.sixKillCount || 0);
+    const acs = Number.isFinite(damage) && rounds > 0
+      ? (damage + killBonus * 110 + assistBonus * 25 + multiExtra * 50) / rounds
+      : null;
+    const player = normalizePlayer({
+      nickname: p.name,
+      role_name: p.name,
+      teamId: p.teamId,
+      characterId: p.characterId,
+      // WeGame 只给 characterId（官方 uuid），中文英雄名要用随包英雄表翻；
+      // 翻不到时保持「未知英雄」，绝不猜。
+      agent: agentNames.get(String(p.characterId || '')) || undefined,
+      kills: p.kills ?? p.statsKills,
+      deaths: p.deaths ?? p.statsDeaths,
+      assists: p.assists ?? p.statsAssists,
+      acs,
+      adr: Number.isFinite(damage) && rounds > 0 ? damage / rounds : null,
+      hs: Number.isFinite(headshots) && hits > 0 ? (headshots / hits) * 100 : null,
+      firstKills: Number.isFinite(Number(p.firstKillCount)) ? Number(p.firstKillCount) : null,
+      plants: Number.isFinite(Number(p.plantCount)) ? Number(p.plantCount) : null,
+      defuses: Number.isFinite(Number(p.defuseCount)) ? Number(p.defuseCount) : null,
+      clutch: Number.isFinite(Number(p.clutchCount)) ? Number(p.clutchCount) : null,
+      tier: Number(p.competitiveTier) || null,
+      score: Number(p.statsScore) || null,
+      is_self: String(p.subject || '') === String(subject || '') ? 1 : 0,
+    }, index, { myTeam: selfTeam, total: rows.length });
+    return { ...player, kast: null, rating, raw: p };
+  }).sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.kills || 0) - (a.kills || 0));
+}
+
 // 把 WeGame battle 归一成 analytics.normalizeMatch 认识的结构。
 // detail 来自 GetBattleDetail：一次返回十人完整真值（含本人 totalHeadshots /
 // totalDamage / firstKillCount / plantCount / defuseCount / performanceScore）。
@@ -1179,5 +1238,5 @@ module.exports = {
   isRefreshDue, refreshDelayMs, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
   credentialStatus, expiresAtOf, summarizeCareerSeasons, GAMEINFO_URL,
   loadGameInfo, buildAssetNames, getBattleList, battleCursor, getBattleDetail, getRoundList, getRoundDetail,
-  battleToRawMatch, syncBattles, eventCoords, apiPost, parseWeaponStats,
+  battleToRawMatch, scoreboardFromDetail, syncBattles, eventCoords, apiPost, parseWeaponStats,
 };

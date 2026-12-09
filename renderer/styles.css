@@ -261,3 +261,151 @@ body.theme-light .update-result.ok{color:#0d8b73}
 body.theme-light .update-result.has-update{color:#c3293a}
 body.theme-light .update-result.warn{color:#9a7413}
 @media(max-width:1100px){.about-grid{grid-template-columns:1fr}.about-card:nth-child(3){grid-column:auto}.about-contact{grid-template-columns:1fr}}
+
+/* ===== 深度复盘（BETA）===== */
+.nav-beta{margin-left:auto;font-size:calc(7.5px * var(--font-scale,1));font-weight:800;letter-spacing:.08em;color:var(--red);border:1px solid rgba(255,70,85,.42);border-radius:5px;padding:1px 4px;line-height:1.4}
+.deep-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.deep-bar .filter-group{display:flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:5px 10px}
+.deep-bar select{background:transparent;border:0;color:var(--text);font-size:calc(11px * var(--font-scale,1))}
+.deep-bar .button{display:inline-flex;align-items:center;gap:6px;font-size:calc(11px * var(--font-scale,1))}
+.deep-samples{margin-left:auto;font-size:calc(10px * var(--font-scale,1));color:var(--muted)}
+.deep-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:stretch}
+/* 两列各自独立堆叠：卡片之间永远是 14px，不会出现半截空白 */
+.deep-col{display:flex;flex-direction:column;gap:14px;min-width:0}
+/* 两列高度对齐后，由每列最后一张卡片吃掉差额，整块底边就是一条直线 */
+.deep-col>.deep-card:last-child{flex:1}
+.deep-card{padding:16px 18px}
+.deep-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}
+.deep-card-head h3{margin:2px 0 0;font-size:calc(14px * var(--font-scale,1));font-weight:800}
+.deep-flag{font-size:calc(8.5px * var(--font-scale,1));font-weight:700;letter-spacing:.06em;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:2px 6px;white-space:nowrap}
+.deep-kpis{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.deep-kpi{background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;display:flex;flex-direction:column;gap:2px}
+.deep-kpi span{font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-kpi b{font-size:calc(19px * var(--font-scale,1));font-weight:800;letter-spacing:-.01em}
+.deep-kpi b.up{color:var(--green)}
+.deep-kpi b.down{color:var(--red)}
+.deep-kpi i{font-size:calc(8.5px * var(--font-scale,1));font-style:normal;color:var(--muted-2)}
+.deep-sides{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:11px}
+.deep-side-col{background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.deep-side-col h4{margin:0 0 6px;font-size:calc(10.5px * var(--font-scale,1));font-weight:800;display:flex;justify-content:space-between;align-items:baseline}
+.deep-side-col h4 span{font-size:calc(8.5px * var(--font-scale,1));font-weight:600;color:var(--muted-2)}
+.deep-side-line{display:flex;align-items:baseline;justify-content:space-between;padding:2px 0;font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-side-line b{font-size:calc(11.5px * var(--font-scale,1));color:var(--text);font-weight:700}
+/* 每个区块是一张统一网格：区块内所有行共用同一套列宽，进度条的左端严格对齐。
+   行本身用 display:contents 只把子元素交给父级网格、不生成盒子；否则每行各算一次
+   max-content，标签一长进度条就被推右（四类死亡四行曾逐行右移 838→928）。 */
+.deep-block{display:grid;grid-template-columns:minmax(76px,max-content) minmax(0,1fr) 32px auto;gap:0 9px;align-items:center;margin-bottom:13px;font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-block:last-child{margin-bottom:0}
+.deep-block>h4,.deep-block>.deep-hint,.deep-block>.deep-empty,.deep-block>.deep-comp{grid-column:1/-1}
+.deep-block>h4{align-self:start}
+/* 「被什么打死 / 死在谁手上」并排，避免死因卡片单独拉出一列超长空白 */
+.deep-block-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px 16px;margin-bottom:13px}
+.deep-block-pair .deep-block{grid-template-columns:minmax(56px,max-content) minmax(32px,1fr) 24px auto;gap:0 6px;font-size:calc(9px * var(--font-scale,1));margin-bottom:0}
+.deep-block-pair .deep-row-label{font-size:calc(9.2px * var(--font-scale,1))}
+.deep-block-pair .deep-block h4{font-size:calc(10px * var(--font-scale,1))}
+.deep-block h4{margin:0 0 7px;font-size:calc(10.5px * var(--font-scale,1));font-weight:800;display:flex;justify-content:space-between;align-items:baseline}
+.deep-block h4 span{font-size:calc(8.5px * var(--font-scale,1));font-weight:600;color:var(--muted-2)}
+.deep-row{display:contents}
+/* 行距只加在文字上。加给全部子元素会把进度条的 6px 高度吃掉（border-box），
+   轨道还在、里面的实条高度变成 0，整条就看不见了。 */
+.deep-row-label,.deep-row b,.deep-row-note{padding:3px 0}
+.deep-row-label{color:var(--text);font-size:calc(10px * var(--font-scale,1));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deep-row b{text-align:right;font-size:calc(10.5px * var(--font-scale,1));color:var(--text)}
+.deep-row-note{text-align:right;color:var(--muted-2);font-size:calc(8.5px * var(--font-scale,1));white-space:nowrap}
+/* 卡片内的细进度条。注意类名不能叫 .deep-bar —— 那是页面顶部筛选条的容器，
+   同名会被这里覆盖成 6px 高的空条，把筛选控件整条裁掉。 */
+.deep-meter{display:block;height:6px;background:var(--surface-3);border-radius:99px;overflow:hidden}
+.deep-meter i{display:block;height:100%;border-radius:99px}
+.deep-meter-cyan{background:var(--cyan)}
+.deep-meter-red{background:var(--red)}
+.deep-meter-gold{background:var(--gold)}
+.deep-meter-green{background:var(--green)}
+.deep-hint{margin:8px 0 0;font-size:calc(8.8px * var(--font-scale,1));line-height:1.7;color:var(--muted-2)}
+.deep-empty{margin:0;font-size:calc(10px * var(--font-scale,1));color:var(--muted-2);line-height:1.7}
+.tone-good{color:var(--green)}.tone-bad{color:var(--red)}.tone-warn{color:var(--gold)}.tone-muted{color:var(--muted)}
+.deep-comp{display:flex;align-items:center;gap:8px;padding:4px 0;font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-comp span{flex:1;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deep-comp b{font-weight:700}
+.deep-comp i{font-style:normal;color:var(--cyan);min-width:36px;text-align:right}
+.deep-peer-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:8px;font-size:calc(9.5px * var(--font-scale,1));color:var(--muted-2)}
+.deep-peer-head b{font-size:calc(11px * var(--font-scale,1));color:var(--text)}
+.deep-peer-row{display:grid;grid-template-columns:minmax(70px,1fr) 52px 1fr 72px;gap:9px;align-items:center;padding:4px 0;font-size:calc(9.5px * var(--font-scale,1))}
+.deep-peer-label{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deep-peer-row b{text-align:right;font-weight:700}
+.deep-peer-rank{text-align:right;color:var(--cyan);font-size:calc(8.8px * var(--font-scale,1))}
+.deep-peer-pool{text-align:right;color:var(--muted-2);font-size:calc(8.2px * var(--font-scale,1))}
+.deep-review{margin-top:14px;padding:16px 18px}
+.deep-review-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.deep-review-head h3{margin:2px 0 4px;font-size:calc(14px * var(--font-scale,1));font-weight:800}
+.deep-review-head p{margin:0;font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-review-head select{background:var(--surface-2);border:1px solid var(--line);border-radius:9px;color:var(--text);padding:6px 9px;font-size:calc(10px * var(--font-scale,1));max-width:320px}
+.deep-findings{margin:4px 0 12px}
+.deep-findings h4{margin:0 0 8px;font-size:calc(12px * var(--font-scale,1));font-weight:800}
+.deep-finding{border-left:2px solid var(--line-strong);padding:5px 0 5px 10px;margin-bottom:8px}
+.deep-finding.tone-bad{border-left-color:var(--red)}
+.deep-finding.tone-good{border-left-color:var(--green)}
+.deep-finding.tone-warn{border-left-color:var(--gold)}
+.deep-finding-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.deep-finding-head strong{font-size:calc(11px * var(--font-scale,1));font-weight:800}
+.deep-finding p{margin:3px 0 0;font-size:calc(9.5px * var(--font-scale,1));line-height:1.7;color:var(--muted)}
+.deep-finding-rounds{display:flex;gap:4px;flex-wrap:wrap}
+.deep-round-chip{background:var(--surface-3);border:1px solid var(--line);color:var(--muted);border-radius:6px;padding:1px 6px;font-size:calc(8.5px * var(--font-scale,1));font-weight:700}
+.deep-round-chip:hover{color:var(--text);border-color:var(--line-strong)}
+/* grid-auto-rows:1fr 让所有行等高（行高取内容最多的那行），回合格子大小就一致了 */
+.deep-timeline{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));grid-auto-rows:1fr;gap:7px}
+.deep-round{background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:7px 9px;transition:border-color .18s,box-shadow .18s}
+.deep-round.win{border-left:2px solid var(--green)}
+.deep-round.loss{border-left:2px solid var(--red)}
+.deep-round.active{border-color:var(--cyan);box-shadow:0 0 0 1px rgba(94,234,212,.35)}
+.deep-round-top{display:flex;align-items:center;gap:5px;font-size:calc(9px * var(--font-scale,1));color:var(--muted)}
+.deep-round-top b{font-size:calc(10px * var(--font-scale,1));color:var(--text);font-weight:800}
+.deep-round-side{color:var(--muted)}
+.deep-round-result{margin-left:auto;color:var(--muted-2);font-size:calc(8.5px * var(--font-scale,1))}
+.deep-alive{font-size:calc(8.5px * var(--font-scale,1));color:var(--muted-2);font-weight:700}
+.deep-round-tags{display:flex;flex-wrap:wrap;gap:3px;margin-top:5px;min-height:14px}
+.deep-tag{font-size:calc(7.6px * var(--font-scale,1));font-weight:700;padding:1px 4px;border-radius:4px;background:var(--surface-3);color:var(--muted)}
+.deep-tag.tag-pistol{background:rgba(233,196,106,.16);color:var(--gold)}
+.deep-tag.tag-advantageLost,.deep-tag.tag-thrown{background:var(--red-soft);color:var(--red)}
+.deep-tag.tag-comeback,.deep-tag.tag-clutch{background:rgba(94,224,160,.14);color:var(--green)}
+.deep-tag.tag-teamFirstKill,.deep-tag.tag-firstKillSelf{background:var(--cyan-soft);color:var(--cyan)}
+.deep-tag.tag-firstDeathSelf{background:rgba(255,70,85,.1);color:#ff8b95}
+.deep-deaths{margin-top:14px}
+.deep-deaths h4{margin:0 0 7px;font-size:calc(10.5px * var(--font-scale,1));font-weight:800;display:flex;gap:8px;align-items:baseline}
+.deep-deaths h4 span{font-size:calc(8.5px * var(--font-scale,1));font-weight:600;color:var(--muted-2)}
+.deep-death-table{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.deep-death-row{display:grid;grid-template-columns:56px 1.1fr 56px 1.2fr 1.6fr;gap:8px;padding:5px 10px;font-size:calc(9.2px * var(--font-scale,1));color:var(--muted);border-top:1px solid var(--line)}
+.deep-death-row:first-child{border-top:0}
+.deep-death-row.head{background:var(--surface-2);color:var(--muted-2);font-size:calc(8.4px * var(--font-scale,1));font-weight:700;letter-spacing:.04em}
+.deep-death-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.deep-targets{margin-top:14px;padding:16px 18px}
+.deep-suggest-row{display:grid;grid-template-columns:1fr auto;gap:4px 12px;align-items:center;background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin-bottom:8px}
+.deep-suggest-row div{display:flex;align-items:baseline;gap:9px;font-size:calc(10px * var(--font-scale,1))}
+.deep-suggest-row div strong{font-weight:800}
+.deep-suggest-row div span{color:var(--cyan);font-size:calc(9.5px * var(--font-scale,1))}
+.deep-suggest-row p{grid-column:1/-1;margin:0;font-size:calc(9.2px * var(--font-scale,1));line-height:1.7;color:var(--muted)}
+.deep-suggest-row .button{grid-row:1;grid-column:2;padding:5px 12px;font-size:calc(9.5px * var(--font-scale,1))}
+.deep-target-row{display:grid;grid-template-columns:1fr auto 74px 44px;gap:10px;align-items:center;background:var(--surface-2);border:1px solid var(--line);border-left:2px solid var(--line-strong);border-radius:10px;padding:9px 12px;margin-bottom:8px}
+.deep-target-row.status-reached{border-left-color:var(--green)}
+.deep-target-row.status-improving{border-left-color:var(--cyan)}
+.deep-target-row.status-behind{border-left-color:var(--red)}
+.deep-target-main{display:flex;flex-direction:column;gap:2px}
+.deep-target-main strong{font-size:calc(10.5px * var(--font-scale,1));font-weight:800}
+.deep-target-main span{font-size:calc(8.8px * var(--font-scale,1));color:var(--muted-2)}
+.deep-target-now{font-size:calc(9.5px * var(--font-scale,1));color:var(--muted)}
+.deep-target-now b{font-size:calc(12px * var(--font-scale,1));color:var(--text)}
+.deep-target-status{font-size:calc(9px * var(--font-scale,1));font-weight:700;text-align:right;color:var(--muted)}
+.status-reached .deep-target-status{color:var(--green)}
+.status-improving .deep-target-status{color:var(--cyan)}
+.status-behind .deep-target-status{color:var(--red)}
+.deep-target-tracked{margin-bottom:6px}
+.deep-target-sub{margin:12px 0 8px;font-size:calc(10px * var(--font-scale,1));font-weight:800;display:flex;gap:8px;align-items:baseline}
+.deep-target-sub span{font-size:calc(8.5px * var(--font-scale,1));font-weight:600;color:var(--muted-2)}
+.deep-note{margin:14px 2px 4px;font-size:calc(8.8px * var(--font-scale,1));line-height:1.9;color:var(--muted-2)}
+.deep-note b{color:var(--muted);font-weight:700}
+.deep-note code{font-family:inherit;background:var(--surface-3);border-radius:4px;padding:0 3px}
+body.theme-light .deep-kpi,body.theme-light .deep-side-col,body.theme-light .deep-round,body.theme-light .deep-suggest-row,body.theme-light .deep-target-row{background:#f6f8fb}
+body.theme-light .deep-meter{background:#e3e9f2}
+body.theme-light .deep-death-row.head{background:#f2f5fa}
+body.theme-light .deep-round-chip{background:#eef2f8}
+body.theme-light .deep-tag{background:#eceff6}
+@media(max-width:1180px){.deep-grid{grid-template-columns:1fr}.deep-col{display:contents}.deep-block-pair{grid-template-columns:1fr}}

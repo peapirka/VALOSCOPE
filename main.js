@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell, nativeTheme, po
 const path = require('node:path');
 const fs = require('node:fs');
 const { AppStore } = require('./core/store');
-const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, weaponsFromEvents, migrateStoredMatches: migrateMatchesCore } = require('./core/analytics');
+const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, normalizePlayer, weaponsFromEvents, migrateStoredMatches: migrateMatchesCore, repairWegameScoreboards } = require('./core/analytics');
 const { createDemoData } = require('./core/demo');
 const mval = require('./core/mval');
 const wegame = require('./core/wegame');
@@ -62,55 +62,6 @@ try {
   }
 } catch { /* 武器表缺失时不做兜底，武器区留空不估算 */ }
 
-// 把 WeGame GetBattleDetail 的十人真值规整成记分板展示结构。
-// totalHeadshots/totalBodyshots/totalLegshots/totalDamage/firstKillCount/plantCount/
-// defuseCount/clutchCount 都是接口真值；kast 字段实测恒为 0 占位，留空不伪装。
-function normalizeWegameScoreboard(players, match, subject) {
-  const selfTeam = players.find((p) => String(p.subject || '') === String(subject || ''))?.team || null;
-  return (players || []).map((p, index) => {
-    const rounds = Number(p.statsRoundsPlayed) || Number(match.roundsWon || 0) + Number(match.roundsLost || 0) || 0;
-    const damage = Number(p.totalDamage);
-    const headshots = Number(p.totalHeadshots);
-    const bodyshots = Number(p.totalBodyshots);
-    const legshots = Number(p.totalLegshots);
-    const hits = (Number.isFinite(headshots) ? headshots : 0)
-      + (Number.isFinite(bodyshots) ? bodyshots : 0)
-      + (Number.isFinite(legshots) ? legshots : 0);
-    // 表现评分 = WeGame performanceScore 真值（13.06 起取代 ACS）；
-    // ACS = 经典平均战斗分，按同场真值派生，两者不再共用同一个数。
-    const rating = Number(p.performanceScore) > 0
-      ? Number(p.performanceScore)
-      : Number(p.statsScore) > 0 && rounds > 0 ? Number(p.statsScore) / rounds : null;
-    const killBonus = Number(p.statsKills) || 0;
-    const assistBonus = Number(p.statsAssists) || 0;
-    const multiExtra = Number(p.tripleKillCount || 0) + 2 * Number(p.quadraKillCount || 0)
-      + 3 * Number(p.pentaKillCount || 0) + 4 * Number(p.sixKillCount || 0);
-    const acs = Number.isFinite(damage) && rounds > 0
-      ? (damage + killBonus * 110 + assistBonus * 25 + multiExtra * 50) / rounds
-      : null;
-    const player = normalizePlayer({
-      nickname: p.name,
-      role_name: p.name,
-      teamId: p.teamId,
-      characterId: p.characterId,
-      kills: p.kills ?? p.statsKills,
-      deaths: p.deaths ?? p.statsDeaths,
-      assists: p.assists ?? p.statsAssists,
-      acs,
-      adr: Number.isFinite(damage) && rounds > 0 ? damage / rounds : null,
-      hs: Number.isFinite(headshots) && hits > 0 ? (headshots / hits) * 100 : null,
-      firstKills: Number.isFinite(Number(p.firstKillCount)) ? Number(p.firstKillCount) : null,
-      plants: Number.isFinite(Number(p.plantCount)) ? Number(p.plantCount) : null,
-      defuses: Number.isFinite(Number(p.defuseCount)) ? Number(p.defuseCount) : null,
-      clutch: Number.isFinite(Number(p.clutchCount)) ? Number(p.clutchCount) : null,
-      tier: Number(p.competitiveTier) || null,
-      score: Number(p.statsScore) || null,
-      is_self: String(p.subject || '') === String(subject || '') ? 1 : 0,
-    }, index, { myTeam: selfTeam, total: players.length });
-    return { ...player, kast: null, rating, raw: p };
-  }).sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.kills || 0) - (a.kills || 0));
-}
-
 let mainWindow;
 let store;
 let activeWegameQr = null;
@@ -145,6 +96,23 @@ function migrateStoredMatches() {
   const { matches, migrated } = migrateMatchesCore(store.data.matches);
   if (migrated) store.saveState({ matches });
   return migrated;
+}
+
+// 历史记分板补数据：旧版同步只落了 characterId，英雄列全成「未知英雄」，
+// 队伍列还把 Blue 硬编码成「我方」（本人在红队时整表反了）。
+// 这里用随包英雄表把 uuid 翻回中文名、按本人队伍重标阵营，只改这两列，幂等。
+function repairScoreboards() {
+  if (!Array.isArray(store?.data?.matches) || store.data.isDemo) return 0;
+  const agentNames = new Map();
+  try {
+    const rows = JSON.parse(fs.readFileSync(path.join(__dirname, 'assets', 'agents.json'), 'utf8')).data || [];
+    for (const row of rows) {
+      if (row?.uuid && row.displayName) agentNames.set(String(row.uuid), String(row.displayName));
+    }
+  } catch { /* 素材缺失时只修队伍，名字保持原样 */ }
+  const { matches, repaired } = repairWegameScoreboards(store.data.matches, agentNames);
+  if (repaired) store.saveState({ matches });
+  return repaired;
 }
 
 // 记分板是掌瓦唯一提供爆头率/ADR/表现评分的接口；把本局真值写回对局，
@@ -309,7 +277,7 @@ async function runSmokeTest() {
       });
     })()`);
     // wegame:syncBattles 在主进程里要做归一化；漏删导出会让扫码后同步整条链路失败。
-    checks.syncHelpersAvailable = [normalizeMatch, normalizeMatches, normalizePlayer, mergeMatches, mergeSyncedMatches, migrateMatchesCore].every((fn) => typeof fn === 'function');
+    checks.syncHelpersAvailable = [normalizeMatch, normalizeMatches, normalizePlayer, mergeMatches, mergeSyncedMatches, migrateMatchesCore, repairWegameScoreboards, wegame.scoreboardFromDetail].every((fn) => typeof fn === 'function');
     // 回归：同步落盘的真值字段必须能扛住启动迁移，否则重启后详情/攻守胜率/热力图全空。
     checks.migrationKeepsLocalTruth = (() => {
       const baseRaw = {
@@ -1011,6 +979,51 @@ async function runSmokeTest() {
       return { hasApi, simulated: result?.simulated === true };
     })()`);
     send('app:dataChanged', normalState);
+    // 深度复盘（BETA）：示例数据没有 gametime/队伍/武器字段，正好验证「缺数据要降级而不是崩」。
+    checks.deepReview = await mainWindow.webContents.executeJavaScript(`(async () => {
+      switchPage('deep');
+      await new Promise((r) => setTimeout(r, 500));
+      const page = document.querySelector('#page-deep');
+      const text = page ? page.textContent : '';
+      const shot = {
+        hidden: page?.hidden,
+        failed: /渲染失败|undefined|null/.test(text),
+        samples: document.querySelector('#deepSamples')?.textContent?.trim(),
+        filterBarHidden: document.querySelector('#filterBar')?.hidden,
+        kpis: document.querySelectorAll('#deepContactBody .deep-kpi').length,
+        peerRows: document.querySelectorAll('#deepPeerBody .deep-peer-row').length,
+        rounds: document.querySelectorAll('#deepTimeline .deep-round').length,
+        findings: document.querySelectorAll('#deepDiagnosis .deep-finding').length,
+        // 顶部筛选条必须是一整排控件（约 38px 高）。曾经进度条也叫 .deep-bar 把它覆盖成
+        // 6px 高的空条，控件被 overflow:hidden 裁掉，只剩一条白色带子。
+        filterRowH: document.querySelector('#page-deep .deep-bar')?.offsetHeight || 0,
+        // 同一个区块里所有进度条必须左端对齐：区块是统一网格、行只做 display:contents。
+        // 曾经每行各自算 max-content，标签一长条就被推右（四类死亡四行 838→928）。
+        barMisalignedBlocks: (() => {
+          let bad = 0;
+          for (const block of document.querySelectorAll('#page-deep .deep-block')) {
+            const xs = new Set(Array.from(block.querySelectorAll('.deep-meter')).map((m) => Math.round(m.getBoundingClientRect().left)));
+            if (xs.size > 1) bad += 1;
+          }
+          return bad;
+        })(),
+        // 实条高度必须是 6px：行距若加到进度条上，border-box 会把高度吃成 0，条就看不见了。
+        meterInnerH: (() => {
+          const i = document.querySelector('#page-deep .deep-block .deep-meter i');
+          return i ? Math.round(i.getBoundingClientRect().height) : 0;
+        })(),
+        meterRule: Array.from(document.styleSheets).some((sheet) => {
+          try {
+            return Array.from(sheet.cssRules).some((rule) => rule.selectorText === '.deep-meter');
+          } catch (err) {
+            return false;
+          }
+        }),
+      };
+      switchPage('overview');
+      await new Promise((r) => setTimeout(r, 200));
+      return shot;
+    })()`);
       checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
       && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
@@ -1024,6 +1037,12 @@ async function runSmokeTest() {
       && checks.aboutPage?.nav === true && checks.aboutPage?.cards === 3 && checks.aboutPage?.hasUpdate === true && checks.aboutPage?.hasDisclaimer === true && checks.aboutPage?.hasContact === true && checks.aboutPage?.versionOk === true && checks.aboutPage?.emailOk === true && checks.aboutPage?.biliOk === true
       && checks.updateFlow?.hasInfo === true && checks.updateFlow?.structured === true && checks.updateFlow?.buttonReset === true && checks.updateFlow?.uiResponded === true
       && checks.inAppUpdater?.hasApi === true && checks.inAppUpdater?.simulated === true
+      && checks.deepReview?.hidden === false && checks.deepReview?.failed === false
+      && checks.deepReview?.filterBarHidden === true && checks.deepReview?.kpis === 4
+      && checks.deepReview?.peerRows > 0 && checks.deepReview?.rounds > 0 && checks.deepReview?.findings > 0
+      && String(checks.deepReview?.samples || '').length > 0
+      && checks.deepReview?.filterRowH > 20 && checks.deepReview?.meterRule === true
+      && checks.deepReview?.barMisalignedBlocks === 0 && checks.deepReview?.meterInnerH >= 5
       && checks.wegameModal?.opened === true && checks.wegameModal?.closed === true
       && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true
@@ -1489,12 +1508,15 @@ function registerIpc() {
       wegameSyncBusy -= 1;
       scheduleWegameRefresh();
     }
+    const agentNames = new Map((result.assets?.agents || [])
+      .map(([id, info]) => [String(id || ''), String(info?.name || '')])
+      .filter(([id, name]) => id && name));
     const matches = result.matches.map((raw) => {
       const match = normalizeMatch(raw);
       const detail = result.details.find((item) => item.id === match.id && item.ok);
       const battleDetail = result.battleDetails?.find((item) => item.id === match.id)?.detail;
       const scoreboard = battleDetail?.players?.length
-        ? normalizeWegameScoreboard(battleDetail.players, match, result.subject) : [];
+        ? wegame.scoreboardFromDetail(battleDetail.players, match, result.subject, agentNames) : [];
       const killEvents = Array.isArray(detail?.events) ? detail.events : [];
       // 武器兜底：GetWeapon 的生涯武器另存在 careerWeapons；这里从逐回合击杀事件
       // 按本人 weaponId 聚合每场武器击杀，报告与记分板的武器区才不会空。
@@ -1659,6 +1681,26 @@ function registerIpc() {
     return { exported: payload.matches.length, filePath: selected.filePath };
   });
 
+  // 深度复盘数据导出：渲染层算好分析结果，这里只负责落盘，不做二次加工。
+  ipcMain.handle('deep:export', async (_event, payload = {}) => {
+    if (!payload || typeof payload !== 'object') throw new Error('复盘数据为空。');
+    if (smokeMode) {
+      const outDir = path.join(app.getPath('temp'), 'valoscope-smoke-output');
+      fs.mkdirSync(outDir, { recursive: true });
+      const file = path.join(outDir, 'smoke-deep.json');
+      fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf8');
+      return { filePath: file, exported: (payload.matches || []).length };
+    }
+    const selected = await dialog.showSaveDialog(mainWindow, {
+      title: '导出深度复盘数据',
+      defaultPath: `VALOSCOPE-复盘数据-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON 数据', extensions: ['json'] }],
+    });
+    if (selected.canceled || !selected.filePath) return { canceled: true };
+    fs.writeFileSync(selected.filePath, JSON.stringify(payload, null, 2), 'utf8');
+    return { filePath: selected.filePath, exported: (payload.matches || []).length };
+  });
+
   // 生成精美分析报告：渲染层负责产出 HTML，这里用隐藏窗口转成 PDF 或长图 PNG。
   ipcMain.handle('report:export', async (_event, options = {}) => {
     let { html } = options;
@@ -1744,6 +1786,7 @@ app.whenReady().then(() => {
   store = new AppStore(app.getPath('userData'), safeStorage);
   if (smokeMode) store.resetData();
   migrateStoredMatches();
+  repairScoreboards();
   applyThemeSource(store.settings?.theme);
   nativeTheme.on('updated', () => send('app:themeChanged', {
     theme: nativeTheme.themeSource,

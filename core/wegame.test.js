@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {
   CookieJar, parseSeasonReport, credentialStatus, isRefreshDue, refreshDelayMs, WegameError,
   syncCareer, loadSeasons, GAMEINFO_URL,
-  buildAssetNames, battleToRawMatch, getBattleList, eventCoords,
+  buildAssetNames, battleToRawMatch, scoreboardFromDetail, getBattleList, eventCoords,
   calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
   createQrQq, pollQrQq, exchangeTicketQq,
 } = require('./wegame');
@@ -467,4 +467,29 @@ test('server-rejected ticket is marked needsRelogin for the UI', async () => {
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('scoreboardFromDetail resolves Chinese agent names and marks sides by the self team', () => {
+  const agents = new Map([['uuid-jett', '捷风'], ['uuid-sage', '贤者']]);
+  const players = [
+    { subject: 'me', name: '我#1', teamId: 'Red', characterId: 'uuid-jett', statsKills: 20, statsDeaths: 10, statsAssists: 5, statsRoundsPlayed: 18, totalDamage: 3000 },
+    { subject: 'mate', name: '队友#2', teamId: 'Red', characterId: 'uuid-sage', statsKills: 12, statsDeaths: 14, statsAssists: 6, statsRoundsPlayed: 18, totalDamage: 2400 },
+    { subject: 'rival', name: '对手#3', teamId: 'Blue', characterId: 'uuid-jett', statsKills: 9, statsDeaths: 18, statsAssists: 3, statsRoundsPlayed: 18, totalDamage: 1800 },
+  ];
+  const board = scoreboardFromDetail(players, { roundsWon: 13, roundsLost: 5 }, 'me', agents);
+  assert.equal(board[0].isSelf, true);
+  assert.deepEqual(board.map((p) => p.agent).sort(), ['捷风', '捷风', '贤者']);
+  // 本人在红队：红队两人都算我方，蓝队算敌方（旧实现把 Blue 硬写成我方，整表是反的）。
+  const self = board.find((p) => p.isSelf);
+  assert.equal(self.team, '我方');
+  assert.equal(board.filter((p) => p.team === '我方').length, 2);
+  assert.equal(board.filter((p) => p.team === '敌方').length, 1);
+});
+
+test('scoreboardFromDetail keeps unknown agents honest when the uuid is missing from the table', () => {
+  const board = scoreboardFromDetail([
+    { subject: 'me', name: '我#1', teamId: 'Blue', characterId: 'uuid-unknown', statsKills: 1, statsDeaths: 1, statsAssists: 0 },
+  ], { roundsWon: 1, roundsLost: 0 }, 'me', new Map());
+  assert.equal(board[0].agent, '未知英雄');
+  assert.equal(board[0].team, '我方');
 });
