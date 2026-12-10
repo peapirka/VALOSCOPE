@@ -1,7 +1,7 @@
 {
   "name": "valoscope",
   "productName": "VALOSCOPE 无畏档案",
-  "version": "1.30.7",
+  "version": "1.30.8",
   "description": "个人无畏契约战绩记录与分析桌面软件",
   "main": "main.js",
   "author": "VALOSCOPE",

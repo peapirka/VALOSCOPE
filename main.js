@@ -943,6 +943,9 @@ async function runSmokeTest() {
       const bili = document.querySelector('#authorBilibili')?.getAttribute('href') || '';
       // 检查更新卡的第二入口（夸克网盘）：链接必须是固定分享地址，且两张卡两列时要等高齐底。
       const quark = document.querySelector('#quarkDownloadLink');
+      const quarkAboveBtn = quark && page?.querySelector('#checkUpdateButton')
+        ? quark.getBoundingClientRect().bottom <= page.querySelector('#checkUpdateButton').getBoundingClientRect().top
+        : true;
       const cardEls = page?.querySelectorAll('.about-card') || [];
       const r0 = cardEls[0]?.getBoundingClientRect();
       const r1 = cardEls[1]?.getBoundingClientRect();
@@ -954,6 +957,7 @@ async function runSmokeTest() {
         versionOk: /^v[0-9]/.test(version) && sidebar.includes(version),
         emailOk: email === 'mailto:peaprika@gmail.com', biliOk: bili.includes('space.bilibili.com/3546611561007917'),
         quarkOk: Boolean(quark) && quark.getAttribute('href') === 'https://pan.quark.cn/s/8c65e1162960' && quark.textContent.includes('夸克'),
+        quarkAboveBtn: quarkAboveBtn === true,
         cardEqualHeight: cols >= 2 && r0 && r1
           ? Math.abs(r0.height - r1.height) <= 1 && Math.abs(r0.bottom - r1.bottom) <= 1
           : true,
@@ -1046,7 +1050,7 @@ async function runSmokeTest() {
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
       && checks.wegameSection?.ok === true && checks.wegameLinkage?.hasFilter === true && checks.wegameLinkage?.topBarHidden === true && checks.wegameLinkage?.heroRemoved === true && checks.wegameLinkage?.rankNamed === true && checks.wegameLinkage?.years >= 1 && checks.wegameLinkage?.totalNote?.includes('全赛幕')
-      && checks.aboutPage?.nav === true && checks.aboutPage?.cards === 3 && checks.aboutPage?.hasUpdate === true && checks.aboutPage?.hasDisclaimer === true && checks.aboutPage?.hasContact === true && checks.aboutPage?.versionOk === true && checks.aboutPage?.emailOk === true && checks.aboutPage?.biliOk === true && checks.aboutPage?.quarkOk === true && checks.aboutPage?.cardEqualHeight === true
+      && checks.aboutPage?.nav === true && checks.aboutPage?.cards === 3 && checks.aboutPage?.hasUpdate === true && checks.aboutPage?.hasDisclaimer === true && checks.aboutPage?.hasContact === true && checks.aboutPage?.versionOk === true && checks.aboutPage?.emailOk === true && checks.aboutPage?.biliOk === true && checks.aboutPage?.quarkOk === true && checks.aboutPage?.quarkAboveBtn === true && checks.aboutPage?.cardEqualHeight === true
       && checks.updateFlow?.hasInfo === true && checks.updateFlow?.structured === true && checks.updateFlow?.buttonReset === true && checks.updateFlow?.uiResponded === true
       && checks.inAppUpdater?.hasApi === true && checks.inAppUpdater?.simulated === true
       && checks.deepReview?.hidden === false && checks.deepReview?.failed === false

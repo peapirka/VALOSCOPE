@@ -243,9 +243,10 @@ body.theme-light .data-wegame-status.warn{color:#c3293a}
 .update-result.has-update{border-color:rgba(255,70,85,.4);color:#ff8a94}
 .update-result.warn{border-color:rgba(233,196,106,.4);color:#e9c46a}
 .update-result a{color:var(--red);text-decoration:underline}
-.about-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:auto}
-/* 检查更新卡的第二入口：虚线边框表示「备用下载方式」，视觉上弱于主按钮 */
-.about-alt{display:flex;align-items:center;gap:10px;margin-top:12px;padding:10px 12px;border:1px dashed var(--line-strong);border-radius:9px;background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:calc(9.5px * var(--font-scale,1));transition:border-color .15s,color .15s,background .15s}
+/* 底部按钮组：与上面的夸克入口同属「下载出口」，成组贴住卡片底边 */
+.about-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:0}
+/* 检查更新卡的第二入口：虚线边框表示「备用下载方式」，视觉上弱于主按钮；放在按钮上方、空白挤到它之前 */
+.about-alt{display:flex;align-items:center;gap:10px;margin-top:auto;margin-bottom:10px;padding:10px 12px;border:1px dashed var(--line-strong);border-radius:9px;background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:calc(9.5px * var(--font-scale,1));transition:border-color .15s,color .15s,background .15s}
 .about-alt:hover{border-color:var(--red);background:var(--red-soft);color:var(--text)}
 .about-alt>[data-icon]{width:16px;height:16px;flex:none;color:var(--red)}
 .about-alt b{color:var(--text);font-weight:700}
