@@ -85,6 +85,9 @@ PY
 rm -f "$TMP_OUT" 2>/dev/null || true
 
 if [ "$CHECK_ONLY" = "1" ]; then
+  echo ""
+  echo "== 顺带验证分享链接（只读，不改动）=="
+  bash "$ROOT/scripts/check-quark-link.sh" --dry || true
   echo "仅检查模式，未上传。"
   exit 0
 fi
@@ -112,6 +115,15 @@ PY
 else
   echo "未找到 v$VERSION 的更新日志正文，跳过。"
 fi
+
+echo ""
+echo "== 验证分享链接 =="
+# 每次同步后都验一次链接：链接是用户唯一入口，传完却打不开等于没发。
+# 失效时该脚本会自动重建分享并回写代码（需要重新打包才体现在界面上）。
+bash "$ROOT/scripts/check-quark-link.sh" || {
+  echo ""
+  echo "警告：分享链接校验未通过，见上方输出。"
+}
 
 echo ""
 echo "== 完成 =="
