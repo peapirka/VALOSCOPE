@@ -229,8 +229,8 @@ body.theme-light .data-wegame-status.warn{color:#c3293a}
 .about-hero h2{margin:3px 0 5px;font-size:calc(17px * var(--font-scale,1))}
 .about-hero p{margin:0;color:var(--muted);font-size:calc(10px * var(--font-scale,1))}
 .about-hero .pill{margin-left:auto;flex:none}
-.about-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-items:start}
-.about-card{padding:22px 24px}
+.about-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-items:stretch}
+.about-card{padding:22px 24px;display:flex;flex-direction:column}
 .about-card:nth-child(3){grid-column:1/-1}
 .about-card-head{display:flex;align-items:center;gap:13px;margin-bottom:14px}
 .about-card-head .source-icon{margin-bottom:0}
@@ -243,7 +243,15 @@ body.theme-light .data-wegame-status.warn{color:#c3293a}
 .update-result.has-update{border-color:rgba(255,70,85,.4);color:#ff8a94}
 .update-result.warn{border-color:rgba(233,196,106,.4);color:#e9c46a}
 .update-result a{color:var(--red);text-decoration:underline}
-.about-actions{display:flex;gap:10px;flex-wrap:wrap}
+.about-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:auto}
+/* 检查更新卡的第二入口：虚线边框表示「备用下载方式」，视觉上弱于主按钮 */
+.about-alt{display:flex;align-items:center;gap:10px;margin-top:12px;padding:10px 12px;border:1px dashed var(--line-strong);border-radius:9px;background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:calc(9.5px * var(--font-scale,1));transition:border-color .15s,color .15s,background .15s}
+.about-alt:hover{border-color:var(--red);background:var(--red-soft);color:var(--text)}
+.about-alt>[data-icon]{width:16px;height:16px;flex:none;color:var(--red)}
+.about-alt b{color:var(--text);font-weight:700}
+.about-alt .about-alt-url{margin-left:auto;color:var(--muted-2);font-size:calc(8.5px * var(--font-scale,1));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.about-alt>[data-icon="arrowRight"]{width:15px;height:15px;color:var(--muted-2)}
+.about-alt:hover>[data-icon="arrowRight"]{color:var(--red)}
 .about-legal{color:var(--muted);font-size:calc(9.5px * var(--font-scale,1));line-height:1.95}
 .about-legal p{margin:0 0 12px}
 .about-legal p:last-child{margin-bottom:0}
