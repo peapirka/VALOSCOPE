@@ -56,7 +56,9 @@ echo "== 目标版本 v$VERSION =="
 echo "安装包：$EXE ($(stat -c %s "$EXE") 字节)"
 
 # 读网盘文件夹现有文件，判断该版本是否已存在
-TMP_OUT="$(mktemp)"
+# 临时目录统一转成 Windows 路径：Git Bash 的 /tmp 与原生 node/python 不共享
+TMP_WIN="$(cygpath -m "${TEMP:-/tmp}")"
+TMP_OUT="$TMP_WIN/qd-sync-$$.txt"
 run_cli share-detail --url "$SHARE_URL" --pdir-fid "$FOLDER_FID" > "$TMP_OUT" 2>/dev/null || true
 python - "$TMP_OUT" "$VERSION" <<'PY'
 import json, sys
@@ -80,7 +82,7 @@ for n in names:
     print("  -", n)
 print("EXISTS=%s" % ('1' if any(version in n and n.endswith('.exe') for n in names) else '0'))
 PY
-rm -f "$TMP_OUT"
+rm -f "$TMP_OUT" 2>/dev/null || true
 
 if [ "$CHECK_ONLY" = "1" ]; then
   echo "仅检查模式，未上传。"
@@ -97,7 +99,7 @@ if [ ! -f "$BODY" ]; then
   BODY="$ROOT/dist/v$VERSION/release-body.md"
 fi
 if [ -f "$BODY" ]; then
-  NOTES="$TEMP/更新日志 v$VERSION.txt"
+  NOTES="$TMP_WIN/更新日志 v$VERSION.txt"
   python - "$BODY" "$NOTES" <<'PY'
 import pathlib, re, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
