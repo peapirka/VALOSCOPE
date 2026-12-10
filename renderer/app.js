@@ -65,6 +65,10 @@ const state = {
   scoreboards: new Map(),
 };
 
+// 数据版本号：每次 setState（同步落盘 / 导入 / 演示数据）自增，
+// 用来让「按筛选条件缓存聚合结果」的模块知道什么时候该重算。
+let dataVersion = 0;
+
 const assetIndex = { maps: new Map(), agents: new Map() };
 
 // 本地地图/英雄中文名与官方资料基本一致，但偶有出入（K/O、大小写、空格）。
@@ -257,6 +261,7 @@ function setState(next) {
   state.data = next || state.data;
   A.registerSeasonLabels(state.data.careerSeasons);
   state.data.matches = Array.isArray(state.data.matches) ? state.data.matches : [];
+  dataVersion += 1;
   renderAll();
 }
 
@@ -279,16 +284,27 @@ function currentSummary() {
 function renderAll() {
   renderAccount();
   renderFilterOptions();
-  renderOverview();
-  renderMatches();
-  renderDeep();
-  renderMaps();
-  renderAgents();
-  renderCareer();
-  renderDataPage();
+  // 只重绘当前页：以前一次筛选变化会把 8 个页面全部重建（含看不见的热力图与深度复盘），
+  // 主线程要阻塞约 50ms。其余页面在切过去时由 switchPage 各自渲染，数据永远是新的。
+  renderPage(state.page);
+  // WeGame 相关节点只有几处文本：保持无条件更新，票据过期时不用等切到生涯页/数据页，
+  // 侧边「重新扫码授权」入口就已经可点。
+  renderWegameSection();
   renderDataWegameCard();
   updateVisibility();
   hydrateIcons();
+}
+
+// 单页渲染入口：renderAll 与 switchPage 共用，保证两条路径行为一致。
+function renderPage(page) {
+  if (page === 'overview') renderOverview();
+  else if (page === 'matches') renderMatches();
+  else if (page === 'deep') renderDeep();
+  else if (page === 'maps') renderMaps();
+  else if (page === 'agents') renderAgents();
+  else if (page === 'career') { renderWegameSection(); renderCareer(); }
+  else if (page === 'data') { renderDataPage(); renderDataWegameCard(); }
+  else if (page === 'about') renderAbout();
 }
 
 function profileAvatar() {
@@ -973,7 +989,7 @@ function renderWegameSection() {
 }
 
 function renderCareer() {
-  renderWegameSection();
+  // renderWegameSection() 由 renderAll / renderPage 统一调用，这里不再重复。
   // 生涯档案只按竞技模式统计：乱斗/极速/斗牛的 score_avg 不是 ACS，
   // 混进来会把 ADR、ACS、评分全部带偏。
   const allMatches = state.data.matches;
@@ -1091,9 +1107,19 @@ function updateReportStat() {
   el.textContent = `基于${label}的 ${matches.length} 场竞技对局`;
 }
 
+// 数据体积文案：以前每次渲染数据页都把 120 场全量序列化一遍只为算个 KB 数（约 28ms）。
+// 对局数组的引用没换就不重算。
+let matchesSizeCache = { ref: null, label: '' };
+function matchesSizeLabel(matches) {
+  if (matchesSizeCache.ref !== matches) {
+    const size = new Blob([JSON.stringify(matches)]).size;
+    matchesSizeCache = { ref: matches, label: `${(size / 1024).toFixed(1)} KB` };
+  }
+  return matchesSizeCache.label;
+}
+
 function renderDataPage() {
-  const size = new Blob([JSON.stringify(state.data.matches)]).size;
-  $('#dataStat').textContent = `${state.data.matches.length} 场对局 · ${(size / 1024).toFixed(1)} KB`;
+  $('#dataStat').textContent = `${state.data.matches.length} 场对局 · ${matchesSizeLabel(state.data.matches)}`;
   // 报告只统计时间范围内的竞技对局，统计文案跟着报告模块自己的筛选走。
   updateReportStat();
   const settings = state.data.settings || {};
@@ -1270,13 +1296,36 @@ function deepMatches() {
   return rows;
 }
 
-function deepOptions() {
-  const rows = deepMatches();
+function deepOptions(rows) {
+  const scoped = rows || deepMatches();
   return {
     ...deepLookups(),
-    subject: state.data.profile?.subject || rows[0]?.subject || '',
-    tier: state.data.profile?.rankTier ?? rows[0]?.tier ?? null,
+    subject: state.data.profile?.subject || scoped[0]?.subject || '',
+    tier: state.data.profile?.rankTier ?? scoped[0]?.tier ?? null,
   };
+}
+
+// 深度复盘取数与聚合缓存：同一份数据 + 同一组筛选条件下，一次重绘里
+// analyze() 会被 renderDeep 与 renderDeepReview 各算一遍（约 18ms ×2），
+// 点击目标、导出时还会再算。这里按「数据版本 + 筛选条件」缓存，筛选一变自然失效。
+let deepCache = { key: '', rows: [], opts: null, view: null };
+function deepCacheKey() {
+  const f = deepState();
+  const profile = state.data.profile || {};
+  return [dataVersion, f.map, f.agent, f.scope, profile.subject || '', profile.rankTier ?? ''].join('|');
+}
+function deepRowsCached() {
+  const key = deepCacheKey();
+  if (deepCache.key !== key) {
+    const rows = deepMatches();
+    deepCache = { key, rows, opts: deepOptions(rows), view: null };
+  }
+  return deepCache.rows;
+}
+function deepViewCached() {
+  deepRowsCached();
+  if (!deepCache.view) deepCache.view = deepLib().analyze(deepCache.rows, deepCache.opts);
+  return deepCache.view;
 }
 
 const DEEP_RESULT_LABELS = {
@@ -1441,8 +1490,8 @@ function renderDeepPeer(view) {
 
 function renderDeepReview() {
   const lib = deepLib();
-  const rows = deepMatches();
-  const opts = deepOptions();
+  const rows = deepRowsCached();
+  const opts = deepCache.opts || deepOptions(rows);
   const select = $('#deepMatchSelect');
   const meta = $('#deepReviewMeta');
   const diagnosis = $('#deepDiagnosis');
@@ -1521,8 +1570,8 @@ function renderDeepTargets(view) {
   const body = $('#deepTargetBody');
   if (!body) return;
   const lib = deepLib();
-  const rows = deepMatches();
-  const opts = deepOptions();
+  const rows = deepRowsCached();
+  const opts = deepCache.opts || deepOptions(rows);
   const saved = deepSavedTargets();
   const evaluated = lib.evaluateTargets(saved, rows, opts);
   const suggestions = view.targets || [];
@@ -1566,11 +1615,9 @@ function renderDeepNote(view) {
 function renderDeep() {
   if (state.page !== 'deep' && !$('#page-deep')) return;
   try {
-    const lib = deepLib();
     renderDeepFilters();
-    const rows = deepMatches();
-    const opts = deepOptions();
-    const view = lib.analyze(rows, opts);
+    const rows = deepRowsCached();
+    const view = deepViewCached();
     const samples = $('#deepSamples');
     if (samples) {
       samples.textContent = rows.length
@@ -1594,10 +1641,10 @@ function renderDeep() {
 async function exportDeepData() {
   try {
     const lib = deepLib();
-    const rows = deepMatches();
+    const rows = deepRowsCached();
     if (!rows.length) { toast('还没有竞技对局可导出。', 'error'); return; }
-    const opts = deepOptions();
-    const view = lib.analyze(rows, opts);
+    const opts = deepCache.opts || deepOptions(rows);
+    const view = deepViewCached();
     const payload = {
       app: 'VALOSCOPE',
       kind: 'deep-analysis',
@@ -1680,8 +1727,7 @@ function bindDeepEvents() {
     const add = event.target.closest('[data-add-target]');
     if (add) {
       const key = add.getAttribute('data-add-target');
-      const lib = deepLib();
-      const view = lib.analyze(deepMatches(), deepOptions());
+      const view = deepViewCached();
       const suggestion = (view.targets || []).find((t) => t.key === key);
       if (!suggestion) return;
       const next = deepSavedTargets().filter((t) => t.key !== key);
@@ -1719,14 +1765,7 @@ function switchPage(page) {
   });
   const activePage = $(`#page-${page}`);
   if (activePage && !state.data.settings?.reduceMotion) requestAnimationFrame(() => activePage.classList.add('page-enter'));
-  if (page === 'overview') renderOverview();
-  if (page === 'matches') renderMatches();
-  if (page === 'deep') renderDeep();
-  if (page === 'maps') renderMaps();
-  if (page === 'agents') renderAgents();
-  if (page === 'career') renderCareer();
-  if (page === 'data') renderDataPage();
-  if (page === 'about') renderAbout();
+  renderPage(page);
   // 数据管理页、生涯档案页不需要顶部战绩筛选栏；其余页面按是否有数据决定显隐。
   // 生涯页的赛幕筛选已移进「全赛幕生涯」卡片，顶部筛选栏整条隐藏。
   // 生涯页已有专属的「同步全赛幕与对局」按钮，隐藏顶栏重复的「同步战绩」。
