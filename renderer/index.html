@@ -239,6 +239,15 @@
           </div>
 
           <div id="replayResult" hidden>
+            <article class="panel coach-panel" id="replayCoach">
+              <div class="coach-head">
+                <div><span class="section-kicker">TACTICAL COACH</span><h3>这一局，问题出在哪</h3><p>按一局真实的决策顺序给判断，数字收在证据里。判断的是选择，不是结果。</p></div>
+                <span class="deep-flag" id="replayCoachCount"></span>
+              </div>
+              <div id="replayCoachFocus"></div>
+              <div class="coach-list" id="replayCoachList"></div>
+              <p class="coach-disclaimer" id="replayCoachDisclaimer"></p>
+            </article>
             <div class="replay-kpis" id="replayKpis"></div>
             <div class="deep-grid">
               <div class="deep-col">
@@ -460,6 +469,7 @@
   <script src="../core/deep.js"></script>
   <script src="../core/replay.js"></script>
   <script src="../core/replay-demo.js"></script>
+  <script src="../core/coach.js"></script>
   <script src="report.js"></script>
   <script src="app.js"></script>
 </body>

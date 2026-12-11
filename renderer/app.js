@@ -2431,6 +2431,59 @@ function renderReplayNote(view) {
   el.innerHTML = `口径：所有分类都是<b>启发式推断</b>，不是 Riot 官方标注。准星/头线/拉枪依赖回放里的视角（yaw/pitch）样本，解不出就留空；<b>结果不等于决策质量</b>——残局判定只看当时的牌面（人数、时间、包状态），不因翻盘倒推。<b>${src}</b> 仅在本机分析，回放文件不上传。`;
 }
 
+function coachConfidenceLabel(confidence) {
+  if (confidence === 'data') return { text: '回放真值', cls: 'ok' };
+  if (confidence === 'inferred') return { text: '真值 + 战术经验', cls: 'warn' };
+  return { text: '信息不足 · 不下结论', cls: 'muted' };
+}
+
+function coachNoteHtml(note, index, isFocus) {
+  const conf = coachConfidenceLabel(note.confidence);
+  const evidence = (note.evidence || []).map((e) =>
+    `<span class="coach-ev"><i>${esc(e.label)}</i><b>${esc(e.value)}</b></span>`).join('');
+  return `<details class="coach-item${isFocus ? ' focus' : ''}"${isFocus ? ' open' : ''}>
+    <summary>
+      <span class="coach-stage">${esc(note.stage)}</span>
+      <span class="coach-claim">${esc(note.claim)}</span>
+      <span class="coach-conf ${conf.cls}">${conf.text}</span>
+      <span class="coach-chevron"></span>
+    </summary>
+    <div class="coach-detail">
+      <p><b>为什么</b>${esc(note.why)}</p>
+      <p><b>下次这样做</b>${esc(note.drill)}</p>
+      <div class="coach-evidence"><span class="coach-ev-title">这条判断依据的数据</span>${evidence || '<span class="coach-ev">证据不足</span>'}</div>
+    </div>
+  </details>`;
+}
+
+function renderReplayCoach(view) {
+  const wrap = $('#replayCoach');
+  if (!wrap) return;
+  const lib = window.ValoCoach;
+  if (!lib || typeof lib.coachNotes !== 'function') { wrap.hidden = true; return; }
+  let coach;
+  try { coach = lib.coachNotes(view); } catch (err) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  const counter = $('#replayCoachCount');
+  if (counter) {
+    const c = coach.coverage || {};
+    counter.textContent = `${c.total || 0} 条判断 · ${c.confirmed || 0} 条真值`;
+  }
+  const focusEl = $('#replayCoachFocus');
+  if (focusEl) {
+    focusEl.innerHTML = coach.focus
+      ? `<div class="coach-focus-label">本场最该改的一件事</div><div class="coach-focus-text">${esc(coach.focus.claim)}</div>`
+      : '';
+    focusEl.hidden = !coach.focus;
+  }
+  const list = $('#replayCoachList');
+  if (list) {
+    list.innerHTML = (coach.notes || []).map((n, i) => coachNoteHtml(n, i, coach.focus && n.id === coach.focus.id)).join('');
+  }
+  const note = $('#replayCoachDisclaimer');
+  if (note) note.textContent = coach.disclaimer || '';
+}
+
 function renderReplay() {
   const r = state.replay;
   const meta = $('#replayMeta');
@@ -2451,6 +2504,7 @@ function renderReplay() {
     if (v.meta && v.meta.map) bits.unshift(v.meta.map);
     meta.textContent = bits.join(' · ');
   }
+  renderReplayCoach(v);
   renderReplayKpis(v);
   renderReplayAim(v);
   renderReplayPreAim(v);
