@@ -1063,6 +1063,18 @@ async function runSmokeTest() {
         rounds: document.querySelectorAll('#replayRounds .replay-round-row').length,
         clutchCards: document.querySelectorAll('#replayClutchBody .replay-clutch').length,
         noteOk: (document.querySelector('#replayNote')?.textContent || '').includes('启发式'),
+        // 战术教练点评：人话判断优先展示，数字证据折叠在 details 内。
+        coachItems: document.querySelectorAll('#replayCoachList .coach-item').length,
+        coachFocus: Boolean(document.querySelector('#replayCoachFocus .coach-focus-text')?.textContent),
+        coachFirst: (() => {
+          const result = document.querySelector('#replayResult');
+          const coach = document.querySelector('#replayCoach');
+          const kpis = document.querySelector('#replayKpis');
+          return Boolean(coach && kpis && coach.compareDocumentPosition(kpis) & Node.DOCUMENT_POSITION_FOLLOWING);
+        })(),
+        coachConfidence: document.querySelectorAll('#replayCoachList .coach-conf.ok').length,
+        coachEvidence: document.querySelectorAll('#replayCoachList .coach-ev').length,
+        coachDisclaimer: (document.querySelector('#replayCoachDisclaimer')?.textContent || '').includes('选择打分'),
         failed: /渲染失败|undefined/.test(page ? page.textContent : ''),
       };
       switchPage('overview');
@@ -1093,6 +1105,8 @@ async function runSmokeTest() {
       && checks.replayPage?.resultShown === true && checks.replayPage?.noticeDemo === true
       && checks.replayPage?.kpis === 4 && checks.replayPage?.shotRows > 4 && checks.replayPage?.rounds > 0
       && checks.replayPage?.clutchCards > 0 && checks.replayPage?.noteOk === true && checks.replayPage?.failed === false
+      && checks.replayPage?.coachItems >= 3 && checks.replayPage?.coachFocus === true && checks.replayPage?.coachFirst === true
+      && checks.replayPage?.coachConfidence >= 2 && checks.replayPage?.coachEvidence >= 3 && checks.replayPage?.coachDisclaimer === true
       && checks.wegameModal?.opened === true && checks.wegameModal?.closed === true
       && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true

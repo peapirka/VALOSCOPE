@@ -1,0 +1,382 @@
+'use strict';
+
+// 原创「战术教练」点评层 ——  VALOSCOPE 无畏档案
+//
+// 设计纪律（写在最前面，改这个文件前先读）：
+// 1. 这不是打分表。竞品那种「身法/枪法/打法/思路/残局五维打分 + 观察/建议 +
+//    AI 追问框」的结构一概不用。这里按「一局里真实的决策顺序」组织：
+//    开局经济 → 控图架位 → 首次接触 → 交火枪法 → 交火之后 → 残局处理。
+// 2. 每条点评必须挂在一个真值字段上（view 里 analyzeReplay 算出来的值）。
+//    数字收进 evidence，主文案说人话。
+// 3. 每条标 confidence：
+//      'data'      —— 判据来自回放真值（位置/角度/时间/花销）
+//      'inferred'  —— 真值 + 战术经验；回放无按键、无声音时只能推断
+//      'unknown'   —— 信息不足，明确不下结论（区别于竞品的「每段都编一句」）
+// 4. 战术原理来自公开的 VALORANT 共识（急停、头线、预瞄、交叉火力、trade、
+//    eco 纪律、残局时间/人数/包状态），阈值是经验值、不是游戏真值，界面须标注。
+// 5. 结果 ≠ 决策质量。只用「当时牌面」评判，不因回合输赢倒推对错。
+// 6. 纯函数，双环境可用。导出名 coachApi，顶层不声明 api/RAD/TAU 等
+//    与 app.js / replay.js 冲突的全局名。
+
+const COACH_STAGES = ['开局经济', '控图架位', '首次接触', '交火枪法', '交火之后', '残局处理'];
+
+function coachNum(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function coachPct(value) {
+  const n = coachNum(value);
+  return n === null ? null : Math.round(n * 10) / 10;
+}
+
+// ---------------------------------------------------------------------------
+// 知识库：每条是一段可复用的战术常识 + 触发条件 + 教练口吻的输出
+// test(view) 只判「这条讲不讲」，severity 决定排序，不决定对错。
+// ---------------------------------------------------------------------------
+const COACH_KB = [
+  // ---- 开局经济 ----
+  {
+    id: 'eco-discipline', stage: '开局经济', severity: 2, confidence: 'data',
+    test(v) {
+      const e = v.economy || {};
+      const eco = coachNum(e.eco);
+      return eco !== null && eco >= 2 && coachNum(e.fullBuy) !== null;
+    },
+    claim(v) {
+      const e = v.economy || {};
+      const eco = coachNum(e.eco) || 0;
+      const full = coachNum(e.fullBuy) || 0;
+      return `这局有 ${eco} 个回合没攒够钱、${full} 个回合是全起。经济起伏本身没错，要看的是省钱的回合有没有真的省下来。`;
+    },
+    why: 'VALORANT 的经济是团队资源：全起约需 3900 信用点（步枪+满甲+技能），eco 局该几乎不花钱、目标是耗对方经济并为下一回合攒出全起。全队经济不统一（有人长枪有人手枪）等于主动送优势。',
+    drill: '买枪前看一眼队友经济：能一起全起就一起，不能就一起省。eco 局只带手枪、顶多留一个关键技能，别中途花掉 1200 买半把枪。',
+    evidence(v) {
+      const e = v.economy || {};
+      return [
+        { label: '全起回合', value: `${coachNum(e.fullBuy) ?? '—'} 局` },
+        { label: '经济局', value: `${coachNum(e.eco) ?? '—'} 局` },
+        { label: '全起胜率', value: e.fullBuyWin === null || e.fullBuyWin === undefined ? '—' : `${coachPct(e.fullBuyWin)}%` },
+        { label: '经济局胜率', value: e.ecoWin === null || e.ecoWin === undefined ? '—' : `${coachPct(e.ecoWin)}%` },
+      ];
+    },
+  },
+
+  // ---- 控图架位 ----
+  {
+    id: 'preaim-first-duel', stage: '控图架位', severity: 3, confidence: 'data',
+    test(v) {
+      const p = coachNum((v.preAim || {}).firstDuelPreAimed);
+      return p !== null && p < 50;
+    },
+    claim(v) {
+      const p = coachPct(v.preAim.firstDuelPreAimed);
+      return `多数回合的第一波交火，你的准星还没提前架到位置（只有 ${p}% 的回合是架好再打）。等于每一波都从「看到人 → 再找人」开始。`;
+    },
+    why: '预瞄是提前把准星放到敌人最可能出现的高度和角度。人的反应有物理下限，提前架好头线能把这段反应时间省掉；而清角、架位是地图知识，不是手感。',
+    drill: '进点前先用 1 秒把准星贴到头线高度，沿常见架位扫过去；别让准星跟着脚走。每个回合开局问一句「这个角如果有人，准星该在哪」。',
+    evidence(v) {
+      return [
+        { label: '首波已架好', value: `${coachPct(v.preAim.firstDuelPreAimed)}%` },
+        { label: '主架朝向', value: (v.preAim.angles || [])[0] ? `${(v.preAim.angles[0].angle % 360)}° 一带` : '—' },
+        { label: '朝向样本', value: `${coachNum(v.preAim.samples) ?? '—'} 帧` },
+      ];
+    },
+  },
+  {
+    id: 'angle-monotony', stage: '控图架位', severity: 1, confidence: 'inferred',
+    test(v) {
+      const a = ((v.preAim || {}).angles || [])[0];
+      return Boolean(a) && coachNum(a.share) !== null && coachNum(a.share) >= 30;
+    },
+    claim(v) {
+      const a = v.preAim.angles[0];
+      return `你的架枪方向相当集中，约 ${coachPct(a.share)}% 的架点时间朝同一带。固定架位一旦被对手预瞄，就很难靠反应赢回来。`;
+    },
+    why: '同一枪线只该站一个人；交叉火力来自两个不同掩体、两条不同角度。长时间只朝一个方向，既容易被针对性预瞄，也让队友少了角度覆盖。',
+    drill: '架点 20~30 秒没 information 就换一个角度；和队友错开枪线，让两个人从两个掩体打同一个入口。',
+    evidence(v) {
+      return (v.preAim.angles || []).slice(0, 3).map((a) => ({ label: `${a.angle % 360}° 一带`, value: `占 ${coachPct(a.share)}% · ${a.holdMs}ms` }));
+    },
+  },
+
+  // ---- 首次接触 ----
+  {
+    id: 'first-contact', stage: '首次接触', severity: 1, confidence: 'data',
+    test(v) {
+      const fk = coachNum((v.contact || {}).firstKills);
+      const fd = coachNum((v.contact || {}).firstDeaths);
+      return fk !== null && fd !== null && fk >= fd && fk > 0;
+    },
+    claim(v) {
+      const c = v.contact;
+      return `这局你拿到 ${c.firstKills} 次首杀、${c.firstDeaths} 次首死。先手做得足，说明进点时机和架位选择是对路的。`;
+    },
+    why: '首杀能直接改变那一回合的人数账，也会逼对方改默认的防守布置。这里只看「先手是谁」，不把回合输赢算进来。',
+    drill: '保持现在的进点节奏，但每次首杀后立刻想两件事：要不要换位、队友能不能补上第二条枪线。',
+    evidence(v) {
+      return [
+        { label: '首杀', value: `${coachNum(v.contact.firstKills) ?? '—'} 次` },
+        { label: '首死', value: `${coachNum(v.contact.firstDeaths) ?? '—'} 次` },
+        { label: '统计回合', value: `${coachNum(v.contact.rounds) ?? '—'} 局` },
+      ];
+    },
+  },
+
+  // ---- 交火枪法 ----
+  {
+    id: 'headline-height', stage: '交火枪法', severity: 3, confidence: 'data',
+    test(v) {
+      const a = v.aim || {};
+      const h = coachNum(a.headLineRate);
+      return a.available === true && h !== null && h < 50;
+    },
+    claim(v) {
+      const h = coachPct(v.aim.headLineRate);
+      return `开火那一瞬间，你的准星只有 ${h}% 的时间落在头线附近——很多时候是在「找头」，不是在「等头」。`;
+    },
+    why: '站立时头部离地约 1.6 米，准星提前放在这个高度，敌人拉出来就是一发。Vandal 全距离 160 头部伤害一发带走满甲，Phantom 在 20 米内也能。头线低一截，击杀时间就从约 0.3 秒翻倍。',
+    drill: '靶场只练一件事：移动 → 急停 → 准星贴头线两发点射。走图时盯着墙角的头线高度，别看地面。',
+    evidence(v) {
+      const a = v.aim || {};
+      return [
+        { label: '头线率', value: `${coachPct(a.headLineRate)}%` },
+        { label: '垂直偏差', value: a.crosshairErrorPitch === null || a.crosshairErrorPitch === undefined ? '—' : `${coachPct(a.crosshairErrorPitch)}°` },
+        { label: '有效样本', value: `${coachNum(a.samples) ?? '—'} 枪` },
+      ];
+    },
+  },
+  {
+    id: 'overshoot', stage: '交火枪法', severity: 2, confidence: 'data',
+    test(v) {
+      const a = v.aim || {};
+      const o = coachNum(a.overshootRate);
+      return a.available === true && o !== null && o > 35;
+    },
+    claim(v) {
+      const o = coachPct(v.aim.overshootRate);
+      return `你拉枪经常甩过头再往回修（约 ${o}% 的拉枪过冲）。高分段拼的不是甩得多快，是到位那一下停得住。`;
+    },
+    why: '过冲说明甩枪幅度超过目标角度，只能靠反向修正补回来，多花几十毫秒。定位靶的核心就是「到位即停」，把幅度练准比练快更划算。',
+    drill: '定位靶练小幅度短甩：看清目标 → 一次到位 → 立刻停。刻意不追求大角度甩枪。',
+    evidence(v) {
+      const a = v.aim || {};
+      return [
+        { label: '过冲占比', value: `${coachPct(a.overshootRate)}%` },
+        { label: '平均拉枪', value: a.flickSize === null || a.flickSize === undefined ? '—' : `${coachPct(a.flickSize)}°` },
+        { label: '平均修正', value: a.correctionMs === null || a.correctionMs === undefined ? '—' : `${a.correctionMs}ms` },
+      ];
+    },
+  },
+  {
+    id: 'movement-shot', stage: '交火枪法', severity: 1, confidence: 'inferred',
+    test(v) {
+      const entries = ((v.aim || {}).entries || []).filter((e) => coachNum(e.heldMs) !== null);
+      if (!entries.length) return false;
+      const quick = entries.filter((e) => coachNum(e.heldMs) < 150).length;
+      return quick / entries.length >= 0.35;
+    },
+    claim() {
+      return '有相当一部分开火发生在准星刚到位的时候，像是「还在动就打了」。这条只是从位移和视角推断——回放里没有按键，不能当成你已经确认在跑动射击。';
+    },
+    why: 'VALORANT 的移动射击散布明显，基本功是「站住再开枪」。急停（松手或反向轻点一下）能把第一发的精度稳住。',
+    drill: '练「移动 → 急停 → 一发」的节奏；中远距离两三发点射，别一直扫。',
+    evidence(v) {
+      const entries = ((v.aim || {}).entries || []).filter((e) => coachNum(e.heldMs) !== null);
+      const quick = entries.filter((e) => coachNum(e.heldMs) < 150);
+      return [
+        { label: '急停不足的开火', value: `${quick.length}/${entries.length} 枪` },
+        { label: '最短稳定时长', value: entries.length ? `${Math.min(...entries.map((e) => coachNum(e.heldMs)))}ms` : '—' },
+      ];
+    },
+  },
+
+  // ---- 交火之后 ----
+  {
+    id: 'trade-rate', stage: '交火之后', severity: 3, confidence: 'data',
+    test(v) {
+      const t = coachNum((v.contact || {}).tradeRate);
+      return t !== null && t < 55 && coachNum(v.contact.tradeChances) > 0;
+    },
+    claim(v) {
+      const t = coachPct(v.contact.tradeRate);
+      return `有人倒下之后，只有约 ${t}% 的情况被换掉。这是全队的补枪指标，但它直接决定「交换之后人数账是赚还是亏」。`;
+    },
+    why: 'trade（队友阵亡后短时间内换掉凶手）是人数交换的核心机制。倒地前报点、卡住两条枪线，队友才有机会补；追着第二个人打往往把自己也送掉。',
+    drill: '听到队友交火先补枪再考虑追击；两个人从两个掩体同时拉，别排队进同一条枪线。',
+    evidence(v) {
+      const c = v.contact || {};
+      return [
+        { label: '补枪率', value: `${coachPct(c.tradeRate)}%` },
+        { label: '补枪机会', value: `${coachNum(c.tradeChances) ?? '—'} 次` },
+        { label: '成功补枪', value: `${coachNum(c.trades) ?? '—'} 次` },
+      ];
+    },
+  },
+
+  // ---- 残局处理 ----
+  {
+    id: 'clutch-low-expected', stage: '残局处理', severity: 3, confidence: 'data',
+    test(v) {
+      return coachNum((v.clutch || {}).forcedDuels) > 0;
+    },
+    claim(v) {
+      const n = coachNum(v.clutch.forcedDuels);
+      return `有 ${n} 个残局是在「人数劣势、包还没下」的时候主动找人打。牌面上这类强开胜率很低，跟枪法好坏无关。`;
+    },
+    why: '残局拼的是信息、时间和道具，不是对枪。1v2 以上要先想法把对方拆成一个个单挑：静步收信息、用道具逼位置、打完一个立刻换位；包没下的时候，时间未必站在你这边。',
+    drill: '残局先停两秒：数人数、看时间、看包。人数劣势时先骗信息再接战，打完一个人马上换掩体。',
+    evidence(v) {
+      const c = v.clutch || {};
+      return [
+        { label: '低期望强开', value: `${coachNum(c.forcedDuels) ?? '—'} 局` },
+        { label: '残局总数', value: `${coachNum(c.total) ?? '—'} 局` },
+        { label: '残局胜率', value: c.winRate === null || c.winRate === undefined ? '—' : `${coachPct(c.winRate)}%` },
+      ];
+    },
+  },
+  {
+    id: 'clutch-late', stage: '残局处理', severity: 2, confidence: 'data',
+    test(v) {
+      return coachNum((v.clutch || {}).lateAggression) > 0;
+    },
+    claim(v) {
+      const n = coachNum(v.clutch.lateAggression);
+      return `有 ${n} 个残局是到了最后十几秒才第一次交火。时间被耗掉，等于把选择权交给对手。`;
+    },
+    why: '包下之后，进攻方可以靠时间逼防守方现身；拆包需要 7 秒，得留够余量。太晚动，对手已经架好了所有角度；太早暴露，又白送信息。',
+    drill: '残局开始先看剩余时间：30 秒以上先控信息、骗道具；15 秒以内必须决定是打是保，别拖到读秒。',
+    evidence(v) {
+      return [
+        { label: '出手偏晚', value: `${coachNum(v.clutch.lateAggression) ?? '—'} 局` },
+        { label: '残局总数', value: `${coachNum(v.clutch.total) ?? '—'} 局` },
+      ];
+    },
+  },
+  {
+    id: 'clutch-unknown', stage: '残局处理', severity: 0, confidence: 'unknown',
+    test(v) {
+      const found = (v.clutch || {}).found || [];
+      return found.some((f) => f.verdict && f.verdict.tone === 'muted');
+    },
+    claim() {
+      return '有几个残局只凭回放里的位置和时间，判断不出你当时掌握多少信息——没有声音、没有报点，这类局面我不下结论。';
+    },
+    why: '「他知不知道你在哪」「有没有听到脚步」决定了残局最优解，但这些不在回放数据里。拿猜测当结论，是复盘最容易骗自己的地方。',
+    drill: '这类回合自己回忆一下：当时听到什么、队友报了什么。补上信息这一维，再看回放才准。',
+    evidence(v) {
+      const found = ((v.clutch || {}).found || []).filter((f) => f.verdict && f.verdict.tone === 'muted');
+      return found.slice(0, 3).map((f) => ({ label: `第 ${f.round + 1} 回合`, value: `1v${f.enemies} · 剩 ${f.timeLeftSec}s · ${f.verdict.label}` }));
+    },
+  },
+  {
+    id: 'death-clusters', stage: '交火之后', severity: 1, confidence: 'inferred',
+    test(v) {
+      const d = ((v.position || {}).deaths || []);
+      return d.length >= 3;
+    },
+    claim(v) {
+      const d = (v.position || {}).deaths || [];
+      return `这局阵亡 ${d.length} 次。点开证据看坐标——如果多次倒在相近位置，那不是运气，是那条枪线一直没人帮你交叉覆盖。`;
+    },
+    why: '反复死在同一区域，通常意味着站位太固定、或者队友没有从第二个角度形成交叉火力。换角度比「下次打准一点」有效得多。',
+    drill: '同一个位置死两次就换点；进点前先确认队友的角度能不能覆盖你的背后。',
+    evidence(v) {
+      return ((v.position || {}).deaths || []).slice(0, 4).map((d) => ({
+        label: `第 ${Math.max(1, Math.round((coachNum(d.t) || 0) / 1000))}s`,
+        value: `坐标 ${Math.round(coachNum(d.x) || 0)}, ${Math.round(coachNum(d.y) || 0)}${d.weapon ? ` · ${d.weapon}` : ''}`,
+      }));
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
+// 回合叙事：每个回合一句话，讲「发生了什么」而不是罗列数字
+// ---------------------------------------------------------------------------
+function roundStories(view) {
+  const v = view || {};
+  const rounds = Array.isArray(v.rounds) ? v.rounds : [];
+  const econByRound = new Map(((v.economy || {}).byRound || []).map((r) => [r.round, r]));
+  const clutchByRound = new Map(((v.clutch || {}).found || []).map((f) => [f.round, f]));
+  const deaths = (v.position || {}).deaths || [];
+  const shots = ((v.aim || {}).entries || []);
+
+  return rounds.map((r) => {
+    const idx = coachNum(r.index);
+    const econ = econByRound.get(idx);
+    const clutch = clutchByRound.get(idx);
+    const myShots = shots.filter((s) => idx !== null && coachNum(s.t) !== null);
+    const parts = [];
+    if (econ) {
+      const tag = { fullBuy: '全起', halfBuy: '半起', eco: '经济局', save: '保枪局' }[econ.tag] || '未记录购买';
+      parts.push(tag);
+    }
+    parts.push(r.side === 'attack' ? '进攻' : '防守');
+    if (coachNum(r.myKills) > 0) parts.push(`你拿下 ${r.myKills} 个人头`);
+    if (clutch) parts.push(`残局 1v${clutch.enemies}${clutch.verdict ? `（${clutch.verdict.label}）` : ''}`);
+    const died = deaths.filter((d) => r.durationSec !== null && coachNum(d.t) !== null);
+    if (died.length) parts.push('中途阵亡');
+
+    return {
+      round: coachNum(r.round) || (idx !== null ? idx + 1 : 0),
+      index: idx,
+      side: r.side,
+      win: Boolean(r.win),
+      story: `${parts.join('，')}；${r.win ? '这分拿下' : '这分丢了'}。`,
+      detail: r.tags && r.tags.length ? r.tags.join(' · ') : '',
+      confidence: 'data',
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 教练点评入口
+// ---------------------------------------------------------------------------
+function coachNotes(view) {
+  const v = view || {};
+  const notes = [];
+  for (const rule of COACH_KB) {
+    let hit = false;
+    try { hit = Boolean(rule.test(v)); } catch (_) { hit = false; }
+    if (!hit) continue;
+    let claim = '';
+    let evidence = [];
+    try { claim = rule.claim(v); } catch (_) { continue; }
+    try { evidence = rule.evidence(v); } catch (_) { evidence = []; }
+    notes.push({
+      id: rule.id,
+      stage: rule.stage,
+      severity: coachNum(rule.severity) || 0,
+      confidence: rule.confidence,
+      claim,
+      why: rule.why,
+      drill: rule.drill,
+      evidence,
+    });
+  }
+  notes.sort((a, b) => b.severity - a.severity || COACH_STAGES.indexOf(a.stage) - COACH_STAGES.indexOf(b.stage));
+
+  const focus = notes.find((n) => n.severity >= 2) || notes[0] || null;
+  const confirmed = notes.filter((n) => n.confidence === 'data').length;
+  const inferred = notes.filter((n) => n.confidence === 'inferred').length;
+  const unknown = notes.filter((n) => n.confidence === 'unknown').length;
+
+  return {
+    source: (v.meta || {}).source || 'replay',
+    stages: COACH_STAGES,
+    notes,
+    focus,
+    stories: roundStories(v),
+    coverage: { confirmed, inferred, unknown, total: notes.length },
+    disclaimer: '战术阈值来自公开的 VALORANT 共识与经验值，不是游戏提供的真值；判据中的数值来自回放本身。没有声音和报点，涉及「当时知不知道」的结论一律标注为推断或不下结论。你是靠选择打分，不是靠结果。',
+  };
+}
+
+const coachApi = {
+  COACH_STAGES, COACH_KB,
+  coachNotes, roundStories, coachNum, coachPct,
+};
+
+if (typeof module !== 'undefined' && module.exports) module.exports = coachApi;
+if (typeof window !== 'undefined') window.ValoCoach = coachApi;
