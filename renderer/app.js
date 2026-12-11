@@ -37,6 +37,7 @@ const PAGE_META = {
   overview: ['PERFORMANCE OVERVIEW', '战绩总览', '把每一局，变成下一步变强的线索。'],
   matches: ['MATCH HISTORY', '对战记录', '每一场的胜负、枪感与成长，都留在这里。'],
   deep: ['DEEP REVIEW', '深度复盘', '这局怎么输的、死在谁手上，逐回合给你答案。'],
+  replay: ['REPLAY ANALYTICS', '录像分析', '把回放拆成逐帧视角与决策，看清每一次开枪。'],
   maps: ['MAP ANALYTICS', '地图分析', '找到你的主场，也找到最需要练的那张图。'],
   agents: ['AGENT ANALYTICS', '英雄分析', '用数据看清，谁才是你的本命英雄。'],
   career: ['CAREER ARCHIVE', '生涯档案', '所有赛季、所有段位，都留在这份档案里。'],
@@ -63,6 +64,8 @@ const state = {
   wegameSyncing: false,
   heatmapMode: 'kill',
   scoreboards: new Map(),
+  // 录像分析页状态：只保存最近一次载入的分析结果，不写盘（回放可能几十 MB）。
+  replay: { view: null, raw: null, info: null, demo: false, fileName: '', loading: false },
 };
 
 // 数据版本号：每次 setState（同步落盘 / 导入 / 演示数据）自增，
@@ -136,6 +139,15 @@ function createPreviewApi() {
     importData: async () => { throw new Error('浏览器预览模式无法读取文件，请使用桌面版。'); },
     exportData: async () => { throw new Error('浏览器预览模式无法导出文件，请使用桌面版。'); },
     exportDeep: async () => { throw new Error('浏览器预览模式无法导出文件，请使用桌面版。'); },
+    replayDemo: async () => {
+      // 预览模式没有主进程 IPC，直接在渲染层用 core 库合成并分析演示回放。
+      const lib = window.ValoReplay;
+      const demoLib = window.ValoReplayDemo;
+      if (!lib || !demoLib) return { ok: false, error: '预览模式缺少录像分析核心库。' };
+      const replay = demoLib.buildDemoReplay();
+      return { ok: true, demo: true, analysis: lib.analyzeReplay(replay), raw: replay };
+    },
+    replayParse: async () => { throw new Error('浏览器预览模式无法读取回放文件，请使用桌面版。'); },
     exportReport: async () => { throw new Error('浏览器预览模式无法生成报告，请使用桌面版。'); },
     minimize: () => {}, maximize: () => {}, close: () => {},
     onWegameQrCreated: noopEvent, onWegameQrStatus: noopEvent, onWegameSyncProgress: noopEvent,
@@ -300,6 +312,7 @@ function renderPage(page) {
   if (page === 'overview') renderOverview();
   else if (page === 'matches') renderMatches();
   else if (page === 'deep') renderDeep();
+  else if (page === 'replay') renderReplay();
   else if (page === 'maps') renderMaps();
   else if (page === 'agents') renderAgents();
   else if (page === 'career') { renderWegameSection(); renderCareer(); }
@@ -1772,7 +1785,7 @@ function switchPage(page) {
   const topSync = $('#syncButton');
   if (topSync) topSync.hidden = page === 'career';
   const bar = $('#filterBar');
-  if (bar) bar.hidden = page === 'data' || page === 'career' || page === 'about' || page === 'deep' || !state.data.matches.length;
+  if (bar) bar.hidden = page === 'data' || page === 'career' || page === 'about' || page === 'deep' || page === 'replay' || !state.data.matches.length;
   $('.main').scrollTo({ top: 0, behavior: 'smooth' });
 }
 
@@ -2212,6 +2225,283 @@ function downloadTemplate() {
   toast('导入模板已下载。');
 }
 
+// ============ 录像分析（BETA）============
+
+function replayLib() {
+  return window.ValoReplay || null;
+}
+
+function fmtNum(value, digits = 1, suffix = '') {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  return `${n.toFixed(digits)}${suffix}`;
+}
+
+function fmtMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return '—';
+  return `${Math.round(n)} ms`;
+}
+
+function replayBlock(label, value, note = '') {
+  return `<div class="replay-block"><span class="replay-block-label">${esc(label)}</span><b>${value}</b><span class="replay-meter"></span><span class="replay-note">${esc(note)}</span></div>`;
+}
+
+function renderReplayNotice() {
+  const el = $('#replayNotice');
+  if (!el) return;
+  const r = state.replay;
+  if (!r.view) { el.hidden = true; return; }
+  el.hidden = false;
+  if (r.demo) {
+    el.className = 'replay-notice demo';
+    el.innerHTML = `<b>演示数据</b> · 这是一份合成的示例回放，用来展示录像分析的完整能力，不是真实对局。要分析自己的回放，请点「选择 .vrf 回放」。`;
+  } else {
+    el.className = 'replay-notice';
+    let html = `<b>真实回放</b> · ${esc(r.fileName || '本地 .vrf')}。`;
+    if (r.info && r.info.branch) html += ` 游戏分支 ${esc(r.info.branch)}。`;
+    if (r.info && Array.isArray(r.info.warnings) && r.info.warnings.length) {
+      html += `<br>解析提示：${r.info.warnings.map((w) => esc(w)).join('；')}`;
+    }
+    el.innerHTML = html;
+  }
+}
+
+function renderReplayKpis(view) {
+  const el = $('#replayKpis');
+  if (!el) return;
+  const aim = view.aim || {};
+  const s = view.samples || {};
+  const kpis = [
+    { label: '开火瞬间头线率', value: aim.headLineRate === null ? '—' : fmtNum(aim.headLineRate, 0, '%'), tone: aim.available ? (aim.headLineRate >= 50 ? 'up' : '') : '' },
+    { label: '首杀 / 首死', value: `${view.contact?.firstKills ?? 0} / ${view.contact?.firstDeaths ?? 0}`, tone: '' },
+    { label: '队友补枪率', value: view.contact?.tradeRate === null ? '—' : fmtNum(view.contact.tradeRate, 0, '%'), tone: '' },
+    { label: '残局胜率', value: view.clutch?.winRate === null ? '—' : fmtNum(view.clutch.winRate, 0, '%'), tone: '' },
+  ];
+  el.innerHTML = kpis.map((k) => `<div class="replay-kpi ${k.tone}"><span>${esc(k.label)}</span><b>${k.value}</b></div>`).join('');
+}
+
+function renderReplayAim(view) {
+  const el = $('#replayAimBody');
+  if (!el) return;
+  const aim = view.aim || {};
+  if (!aim.available) {
+    el.innerHTML = `<p class="replay-empty-inline">${esc(aim.note || '该回放没有视角数据，准星与头线分析不可用。')}</p>`;
+    return;
+  }
+  const sign = (v) => (v === null ? '—' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)}°`);
+  let html = '<div class="deep-block-pair"><div>';
+  html += replayBlock('水平偏差均值', sign(aim.crosshairErrorYaw), aim.samples ? `${aim.samples} 枪` : '');
+  html += replayBlock('垂直偏差均值', sign(aim.crosshairErrorPitch), '');
+  html += '</div><div>';
+  html += replayBlock('开火头线率', aim.headLineRate === null ? '—' : fmtNum(aim.headLineRate, 0, '%'), '落头线附近');
+  html += replayBlock('拉枪幅度', aim.flickSize === null ? '—' : fmtNum(aim.flickSize, 0, '°'), '开火前 0.9s');
+  html += '</div></div>';
+  html += replayBlock('拉枪过冲占比', aim.overshootRate === null ? '—' : fmtNum(aim.overshootRate, 0, '%'), '拉过头');
+  html += replayBlock('到位到开火', fmtMs(aim.correctionMs), '修正耗时');
+  el.innerHTML = html;
+}
+
+function renderReplayPreAim(view) {
+  const el = $('#replayPreAimBody');
+  const flag = $('#replayPreAimFlag');
+  if (!el) return;
+  const p = view.preAim || {};
+  if (!p.available) {
+    el.innerHTML = `<p class="replay-empty-inline">${esc(p.note || '无视角数据，架点分析不可用。')}</p>`;
+    if (flag) flag.textContent = '不可用';
+    return;
+  }
+  if (flag) flag.textContent = `${p.samples || 0} 帧`;
+  let html = replayBlock('首波交火前已架好', p.firstDuelPreAimed === null ? '—' : fmtNum(p.firstDuelPreAimed, 0, '%'), '前 1 秒');
+  html += '<h4 style="margin:8px 0 4px;font-size:calc(10px * var(--font-scale,1));font-weight:800">主要架枪朝向</h4>';
+  if (!p.angles.length) html += '<p class="replay-empty-inline">没有可统计的稳定朝向。</p>';
+  else {
+    html += p.angles.map((a) => replayBlock(`${a.angle}°`, fmtNum(a.share, 0, '%'), `停留 ${Math.round(a.holdMs / 1000)}s`)).join('');
+  }
+  el.innerHTML = html;
+}
+
+function renderReplayContact(view) {
+  const el = $('#replayContactBody');
+  if (!el) return;
+  const c = view.contact || {};
+  let html = replayBlock('首杀 / 首死', `${c.firstKills ?? 0} / ${c.firstDeaths ?? 0}`, '本场');
+  html += replayBlock('Trade 换掉率', c.tradeRate === null ? '—' : fmtNum(c.tradeRate, 0, '%'), `${c.trades || 0}/${c.tradeChances || 0}`);
+  html += replayBlock('补枪延迟', fmtMs(c.tradeDelay), '队友换人');
+  el.innerHTML = html;
+}
+
+function renderReplayClutch(view) {
+  const el = $('#replayClutchBody');
+  if (!el) return;
+  const c = view.clutch || {};
+  let html = replayBlock('残局次数 / 拿下', `${c.total || 0} / ${c.won || 0}`, '1vX 且队友全灭');
+  if (c.forcedDuels) html += replayBlock('低期望强开', `${c.forcedDuels}`, '1v3+ 未下包就找人');
+  if (c.lateAggression) html += replayBlock('读秒才接战', `${c.lateAggression}`, '最后 15 秒');
+  if (!c.found || !c.found.length) {
+    html += '<p class="replay-empty-inline" style="margin-top:8px">这场没有进入 1vX 残局的回合。</p>';
+  } else {
+    html += '<div style="margin-top:8px">';
+    for (const f of c.found.slice(0, 6)) {
+      const v = f.verdict || { tone: 'muted', label: '—', why: '' };
+      html += `<div class="replay-clutch tone-${esc(v.tone)}"><div class="replay-clutch-head"><b>第 ${f.round} 回合</b><span class="replay-verdict">${esc(v.label)}</span><span>1v${f.enemies} · 剩 ${f.timeLeftSec}s · ${f.planted ? '已下包' : '未下包'} · ${f.win ? '拿下' : '丢掉'}</span></div><p>${esc(v.why)}</p></div>`;
+    }
+    html += '</div>';
+  }
+  el.innerHTML = html;
+}
+
+function renderReplayEcon(view) {
+  const el = $('#replayEconBody');
+  const flag = $('#replayEconFlag');
+  if (!el) return;
+  const e = view.econ || view.economy || {};
+  if (flag) flag.textContent = `${e.rounds || 0} 回合样本`;
+  let html = replayBlock('全起 / 半起 / eco', `${e.fullBuy || 0} / ${e.halfBuy || 0} / ${e.eco || 0}`, '按消费分档');
+  html += replayBlock('全起回合胜率', e.fullBuyWin === null || e.fullBuyWin === undefined ? '—' : fmtNum(e.fullBuyWin, 0, '%'), `${e.fullBuy || 0} 回合`);
+  const u = view.utility || {};
+  html += `<h4 style="margin:8px 0 4px;font-size:calc(10px * var(--font-scale,1));font-weight:800">道具</h4>`;
+  html += replayBlock('使用次数', `${u.used || 0}`, Object.keys(u.byKind || {}).length ? Object.entries(u.byKind).map(([k, v]) => `${k} ${v}`).join(' · ') : '');
+  html += replayBlock('道具后接战', u.avgToContactMs === null ? '—' : fmtMs(u.avgToContactMs), '平均间隔');
+  el.innerHTML = html;
+}
+
+function renderReplayPos(view) {
+  const el = $('#replayPosBody');
+  if (!el) return;
+  const p = view.position || {};
+  let html = replayBlock('有效位置帧', `${p.samples || 0}`, `网格 ${p.gridSize || 800}`);
+  html += replayBlock('本人阵亡点', `${(p.deaths || []).length}`, '热力取前 40 格');
+  if (p.cells && p.cells.length) {
+    html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px">';
+    html += p.cells.slice(0, 16).map((c) => `<span class="deep-round-chip" title="帧数 ${c.count}">(${c.x},${c.y})</span>`).join('');
+    html += '</div>';
+  }
+  el.innerHTML = html;
+}
+
+function renderReplayShots(view) {
+  const el = $('#replayShots');
+  const flag = $('#replayShotCount');
+  if (!el) return;
+  const entries = (view.aim && view.aim.entries) || [];
+  if (flag) flag.textContent = `${entries.length} 枪`;
+  if (!entries.length) {
+    el.innerHTML = '<p class="replay-empty-inline">没有可展示的开火记录。</p>';
+    return;
+  }
+  let html = '<div class="replay-shot-row head"><span>时间</span><span>距离</span><span>水平偏差</span><span>垂直偏差</span><span>拉枪</span><span>结果</span></div>';
+  for (const s of entries) {
+    const sec = Number(s.t) / 1000;
+    const time = Number.isFinite(sec) ? `${sec.toFixed(1)}s` : '—';
+    const res = s.headshot ? '<b class="hs">爆头</b>' : (s.hit ? '<b class="hit">命中</b>' : '<b class="miss">空枪</b>');
+    html += `<div class="replay-shot-row"><span>${time}</span><span>${esc(s.range || '—')} ${s.distance === null ? '' : `(${s.distance}m)`}</span><span>${s.errYaw === null ? '—' : `${s.errYaw > 0 ? '+' : ''}${s.errYaw}°`}</span><span>${s.errPitch === null ? '—' : `${s.errPitch > 0 ? '+' : ''}${s.errPitch}°`}${s.headBand ? ' ◎' : ''}</span><span>${s.flickDeg === null ? '—' : `${s.flickDeg}°`}${s.overshot === true ? ' 过冲' : ''}</span><span>${res}</span></div>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderReplayRounds(view) {
+  const el = $('#replayRounds');
+  if (!el) return;
+  const rows = view.rounds || [];
+  if (!rows.length) { el.innerHTML = '<p class="replay-empty-inline">这份回放没有回合数据。</p>'; return; }
+  el.innerHTML = rows.map((r) => {
+    const side = r.side === 'attack' ? '进攻' : (r.side === 'defense' ? '防守' : '—');
+    const tags = (r.tags || []).map((t) => `<span>${esc(t)}</span>`).join('');
+    return `<div class="replay-round-row ${r.win ? 'win' : 'loss'}"><b>#${r.round}</b><span>${esc(side)}</span><div class="replay-round-tags">${tags || '<span>无事件</span>'}</div><b>${r.win ? '胜' : '负'}</b></div>`;
+  }).join('');
+}
+
+function renderReplayTargets(view) {
+  const el = $('#replayTargets');
+  if (!el) return;
+  const list = view.targets || [];
+  if (!list.length) { el.innerHTML = '<p class="replay-empty-inline">本场数据样本有限，暂不生成下一场目标。</p>'; return; }
+  el.innerHTML = list.map((t) => {
+    const dir = t.direction === 'down' ? '↓' : '↑';
+    return `<div class="deep-target-row"><div class="deep-target-main"><strong>${esc(t.label)}</strong><span>${esc(t.why)}</span></div><div class="deep-target-now">当前 <b>${t.current === null ? '—' : `${t.current}${t.unit || ''}`}</b></div><div class="deep-target-now">目标 <b>${t.goal === null ? '—' : `${t.goal}${t.unit || ''}`}</b></div><div class="deep-target-status">${dir}</div></div>`;
+  }).join('');
+}
+
+function renderReplayNote(view) {
+  const el = $('#replayNote');
+  if (!el) return;
+  const src = view.meta?.source === 'demo' ? '演示数据（合成）' : '真实回放';
+  el.innerHTML = `口径：所有分类都是<b>启发式推断</b>，不是 Riot 官方标注。准星/头线/拉枪依赖回放里的视角（yaw/pitch）样本，解不出就留空；<b>结果不等于决策质量</b>——残局判定只看当时的牌面（人数、时间、包状态），不因翻盘倒推。<b>${src}</b> 仅在本机分析，回放文件不上传。`;
+}
+
+function renderReplay() {
+  const r = state.replay;
+  const meta = $('#replayMeta');
+  if (r.loading && meta) { meta.textContent = '正在解析回放…'; return; }
+  renderReplayNotice();
+  if (!r.view) {
+    if ($('#replayEmpty')) $('#replayEmpty').hidden = false;
+    if ($('#replayResult')) $('#replayResult').hidden = true;
+    if (meta) meta.textContent = '尚未载入回放';
+    return;
+  }
+  if ($('#replayEmpty')) $('#replayEmpty').hidden = true;
+  if ($('#replayResult')) $('#replayResult').hidden = false;
+  const v = r.view;
+  const s = v.samples || {};
+  if (meta) {
+    const bits = [`${s.rounds || 0} 回合`, `${s.shots || 0} 次开火`, `${s.moves || 0} 帧`];
+    if (v.meta && v.meta.map) bits.unshift(v.meta.map);
+    meta.textContent = bits.join(' · ');
+  }
+  renderReplayKpis(v);
+  renderReplayAim(v);
+  renderReplayPreAim(v);
+  renderReplayContact(v);
+  renderReplayClutch(v);
+  renderReplayEcon(v);
+  renderReplayPos(v);
+  renderReplayShots(v);
+  renderReplayRounds(v);
+  renderReplayTargets(v);
+  renderReplayNote(v);
+  hydrateIcons($('#page-replay') || document);
+}
+
+async function loadDemoReplay() {
+  if (!api.replayDemo) { toast('当前版本不支持录像分析。', 'error'); return; }
+  state.replay.loading = true;
+  renderReplay();
+  try {
+    const res = await api.replayDemo();
+    if (!res || !res.ok) throw new Error(res?.error || '演示回放载入失败');
+    state.replay = { view: res.analysis, raw: res.raw, info: null, demo: true, fileName: '', loading: false };
+    toast('演示回放已载入，下面全是合成数据。');
+  } catch (error) {
+    state.replay.loading = false;
+    toast(error.message || '演示回放载入失败', 'error');
+  }
+  renderReplay();
+}
+
+async function importReplay() {
+  if (!api.replayParse) { toast('当前版本不支持录像分析。', 'error'); return; }
+  state.replay.loading = true;
+  renderReplay();
+  try {
+    const res = await api.replayParse();
+    if (!res || res.canceled) {
+      state.replay.loading = false;
+      renderReplay();
+      return;
+    }
+    if (!res.ok) throw new Error(res.error || '回放解析失败');
+    state.replay = { view: res.analysis, raw: res.raw, info: res.info || null, demo: false, fileName: res.fileName || '', loading: false };
+    toast(`已解析 ${res.fileName || '回放'}${res.info?.withView ? ` · ${res.info.withView} 帧含视角` : ''}`);
+  } catch (error) {
+    state.replay.loading = false;
+    toast(error.message || '回放解析失败', 'error');
+  }
+  renderReplay();
+}
+
 function bindEvents() {
   document.addEventListener('error', (event) => {
     if (event.target instanceof HTMLImageElement) event.target.style.display = 'none';
@@ -2310,6 +2600,8 @@ function bindEvents() {
   $('#dataImportButton').addEventListener('click', importData);
   $('#exportButton').addEventListener('click', exportData);
   bindDeepEvents();
+  $('#replayImportButton')?.addEventListener('click', importReplay);
+  $('#replayDemoButton')?.addEventListener('click', loadDemoReplay);
   $('#reportPdfButton')?.addEventListener('click', () => exportReport('pdf'));
   $('#reportImageButton')?.addEventListener('click', () => exportReport('image'));
   $('#reportRange')?.addEventListener('change', updateReportStat);

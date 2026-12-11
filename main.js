@@ -1040,6 +1040,35 @@ async function runSmokeTest() {
       await new Promise((r) => setTimeout(r, 200));
       return shot;
     })()`);
+      // 录像分析（BETA）：验证独立导航、切页、演示回放载入与各卡片渲染。
+      checks.replayPage = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const nav = document.querySelector('.nav-item[data-page="replay"]');
+      const hasBeta = nav ? Boolean(nav.querySelector('.nav-beta')) : false;
+      switchPage('replay');
+      await new Promise((r) => setTimeout(r, 200));
+      const page = document.querySelector('#page-replay');
+      const hiddenAtStart = page?.hidden === false;
+      const filterBarHidden = document.querySelector('#filterBar')?.hidden === true;
+      const emptyShown = document.querySelector('#replayEmpty')?.hidden === false;
+      // 直接调用渲染层的演示载入函数（IPC 在冒烟模式仍返回演示数据）。
+      await loadDemoReplay();
+      await new Promise((r) => setTimeout(r, 300));
+      const resultShown = document.querySelector('#replayResult')?.hidden === false;
+      const noticeDemo = document.querySelector('#replayNotice')?.className?.includes('demo');
+      const shot = {
+        nav: Boolean(nav), hasBeta, hiddenAtStart, filterBarHidden, emptyShown,
+        resultShown, noticeDemo,
+        kpis: document.querySelectorAll('#replayKpis .replay-kpi').length,
+        shotRows: document.querySelectorAll('#replayShots .replay-shot-row').length,
+        rounds: document.querySelectorAll('#replayRounds .replay-round-row').length,
+        clutchCards: document.querySelectorAll('#replayClutchBody .replay-clutch').length,
+        noteOk: (document.querySelector('#replayNote')?.textContent || '').includes('启发式'),
+        failed: /渲染失败|undefined/.test(page ? page.textContent : ''),
+      };
+      switchPage('overview');
+      await new Promise((r) => setTimeout(r, 150));
+      return shot;
+    })()`);
       checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
       && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
@@ -1059,6 +1088,11 @@ async function runSmokeTest() {
       && String(checks.deepReview?.samples || '').length > 0
       && checks.deepReview?.filterRowH > 20 && checks.deepReview?.meterRule === true
       && checks.deepReview?.barMisalignedBlocks === 0 && checks.deepReview?.meterInnerH >= 5
+      && checks.replayPage?.nav === true && checks.replayPage?.hasBeta === true
+      && checks.replayPage?.hiddenAtStart === true && checks.replayPage?.filterBarHidden === true && checks.replayPage?.emptyShown === true
+      && checks.replayPage?.resultShown === true && checks.replayPage?.noticeDemo === true
+      && checks.replayPage?.kpis === 4 && checks.replayPage?.shotRows > 4 && checks.replayPage?.rounds > 0
+      && checks.replayPage?.clutchCards > 0 && checks.replayPage?.noteOk === true && checks.replayPage?.failed === false
       && checks.wegameModal?.opened === true && checks.wegameModal?.closed === true
       && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true
@@ -1718,6 +1752,53 @@ function registerIpc() {
   });
 
   // 生成精美分析报告：渲染层负责产出 HTML，这里用隐藏窗口转成 PDF 或长图 PNG。
+  // 录像分析：内置演示回放（合成数据，界面标注「演示」）。
+  ipcMain.handle('replay:demo', async () => {
+    const { buildDemoReplay } = require('./core/replay-demo');
+    const replay = buildDemoReplay();
+    const R = require('./core/replay');
+    const analysis = R.analyzeReplay(replay);
+    return { ok: true, demo: true, analysis, raw: replay };
+  });
+
+  // 录像分析：解析本地 .vrf。文件在对话框里选，主进程读取字节再交给适配器，
+  // 避免把 50–80MB 的 buffer 跨进程传到渲染层。解析/分析都在主进程完成，
+  // 只把结构化结果回传。冒烟模式不弹对话框。
+  ipcMain.handle('replay:parse', async (_event, options = {}) => {
+    if (smokeMode) return { ok: false, error: '冒烟测试模式：不解析真实回放。' };
+    let filePath = options.filePath || '';
+    if (!filePath) {
+      const selected = await dialog.showOpenDialog(mainWindow, {
+        title: '选择 VALORANT 回放文件（.vrf）',
+        filters: [{ name: 'VALORANT 回放', extensions: ['vrf'] }],
+        properties: ['openFile'],
+      });
+      if (selected.canceled || !selected.filePaths[0]) return { canceled: true };
+      filePath = selected.filePaths[0];
+    }
+    if (!/\.vrf$/i.test(filePath)) return { ok: false, error: '请选择 .vrf 格式的回放文件。' };
+    let bytes;
+    try {
+      const stat = fs.statSync(filePath);
+      if (stat.size > 300 * 1024 * 1024) return { ok: false, error: '回放文件超过 300 MB，可能不是标准对局回放。' };
+      bytes = fs.readFileSync(filePath);
+    } catch (error) {
+      return { ok: false, error: '无法读取回放文件。', hint: String(error?.message || error) };
+    }
+    const { parseVrf } = require('./core/vrf');
+    const parsed = await parseVrf(bytes);
+    if (!parsed.ok) return parsed;
+    const R = require('./core/replay');
+    // 先用回放里解出的自己（guid/agent）补足 meta
+    const self = (parsed.replay.players || []).find((p) => p.isSelf) || parsed.replay.players?.[0];
+    if (self) {
+      parsed.replay.selfGuid = self.guid;
+      parsed.replay.meta.agent = self.agent || '';
+    }
+    const analysis = R.analyzeReplay(parsed.replay);
+    return { ok: true, demo: false, analysis, raw: parsed.replay, info: parsed.info, fileName: path.basename(filePath) };
+  });
+
   ipcMain.handle('report:export', async (_event, options = {}) => {
     let { html } = options;
     const { format = 'pdf', defaultName = 'VALOSCOPE-分析报告' } = options;

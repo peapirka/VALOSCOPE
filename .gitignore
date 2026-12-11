@@ -33,3 +33,6 @@ desktop.ini
 
 # 本地临时空文件
 /b
+
+# 工作记忆（不属于产品源码）
+.workbuddy/
