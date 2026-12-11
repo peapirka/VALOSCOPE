@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld('valoscope', {
   importData: () => invoke('data:import'),
   exportData: () => invoke('data:export'),
   exportDeep: (payload) => invoke('deep:export', payload),
+  replayDemo: () => invoke('replay:demo'),
+  replayParse: (options) => invoke('replay:parse', options),
   exportReport: (options) => invoke('report:export', options),
   minimize: () => invoke('window:minimize'),
   maximize: () => invoke('window:maximize'),
