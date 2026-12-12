@@ -53,6 +53,18 @@ app.whenReady().then(async () => {
     };
     const pt = row && c ? analytics.worldPoint(med('x'), med('y'), row, c) : null;
     console.log(`${name.slice(0, 8)} ✅ 版本 ${rep.meta.version} · 位置 ${rep.moves.length} 帧 · 槽位 ${agents} · 地图 ${rep.meta.mapId} · 标定 ${c ? c.orientation + ' ' + c.calloutHit + '/' + c.calloutTotal : '无'} · 投影 ${pt ? pt.x.toFixed(3) + ',' + pt.y.toFixed(3) : '无'}`);
+    // 几何层：产物里也得能算出阵亡与交火，不然「能解析」和「有分析」是两回事。
+    // 这里随便取帧数最多的角色当「我」，只为验证链路通，不对外报数。
+    try {
+      const GEO = require(path.join(ASAR, 'core', 'replay-geo.js'));
+      const R = require(path.join(ASAR, 'core', 'replay.js'));
+      rep.selfGuid = String(topGuid);
+      rep.geo = GEO.buildGeo(rep);
+      const view = R.analyzeReplay(rep);
+      console.log(`         几何：阵亡 ${(rep.geo.deaths || []).length} · 交火 ${view.aim.samples} 段 · 回合 ${view.rounds.length} · 头线 ${view.aim.headLineRate ?? '—'}% · 首死 ${view.contact.firstDeaths}/${view.contact.rounds} · basis=${view.basis}`);
+    } catch (error) {
+      console.log('         ❌ 几何层失败:', String(error && error.message || error).slice(0, 160));
+    }
   }
   app.quit();
 });

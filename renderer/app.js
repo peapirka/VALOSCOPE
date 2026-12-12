@@ -2561,6 +2561,16 @@ function renderReplaySides(b) {
       ${goalBlock(s.goal)}
     </article>`;
   };
+  // 攻防分不了边就别摆两个「0 回合 · 0 胜」的卡片：回放里没有攻防标记，
+  // 也没有包/结算事件，硬分只会给出错的结论。
+  const noSide = Boolean(b.sides)
+    && Number((b.sides.attack || {}).rounds || 0) === 0
+    && Number((b.sides.defense || {}).rounds || 0) === 0
+    && (b.rounds || []).length > 0;
+  if (noSide) {
+    el.innerHTML = '<article class="panel side-block"><p class="side-note">这份回放解不出攻防归属（没有攻防标记，也没有包与结算事件），所以不做进攻/防守分边复盘；整局结论在上面的简报和下面的指标表里。</p></article>';
+    return;
+  }
   el.innerHTML = `<div class="side-grid">${block(b.sides.attack, '进攻复盘', 'ATTACK REVIEW')}${block(b.sides.defense, '防守复盘', 'DEFENSE REVIEW')}</div>`;
 }
 
@@ -2615,6 +2625,15 @@ function renderReplayMetricTabs(b) {
 }
 
 function renderReplayCharts(b, v) {
+  const geoBasis = v && v.basis === 'geometry';
+  const scatterNote = document.getElementById('replayScatterNote');
+  if (scatterNote) scatterNote.textContent = geoBasis
+    ? '一点一次交火，中心十字＝准星正中，横带＝头线判定带'
+    : '一点一枪，中心十字＝准星正中，横带＝头线判定带';
+  const foldTitle = document.getElementById('replayShotFoldTitle');
+  if (foldTitle) foldTitle.textContent = geoBasis ? '逐次交火明细' : '逐枪明细';
+  const foldHint = document.getElementById('replayShotFoldHint');
+  if (foldHint) foldHint.textContent = geoBasis ? '准星压到敌方头顶的每一段' : '默认只看高光与致命回合';
   const charts = window.ValoCharts;
   const radarEl = $('#replayRadar');
   const scatterEl = $('#replayScatter');
@@ -2736,8 +2755,8 @@ function renderReplayRounds(b) {
     // 没有标记也要占住这一格，否则 5 列变 4 列，整行会错位。
     const badge = r.flag === 'highlight' ? '<span class="round-flag hl">高光</span>'
       : (r.flag === 'fatal' ? '<span class="round-flag ft">致命</span>' : '<span class="round-slot"></span>');
-    return `<button type="button" class="replay-round-row ${r.win ? 'win' : 'loss'}${r.flag ? ` flag-${r.flag}` : ''}${focus === r.round ? ' focused' : ''}" data-round="${r.round}">
-      <b>#${r.round}</b><span>${esc(side)}</span>${badge}<div class="replay-round-main"><div class="replay-round-tags">${chips || '<span>无事件</span>'}</div><p class="round-line">${esc(r.line || '')}</p></div><b>${r.win ? '胜' : '负'}</b></button>`;
+    return `<button type="button" class="replay-round-row ${r.win === true ? 'win' : (r.win === false ? 'loss' : '')}${r.flag ? ` flag-${r.flag}` : ''}${focus === r.round ? ' focused' : ''}" data-round="${r.round}">
+      <b>#${r.round}</b><span>${esc(side)}</span>${badge}<div class="replay-round-main"><div class="replay-round-tags">${chips || '<span>无事件</span>'}</div><p class="round-line">${esc(r.line || '')}</p></div><b>${r.win === true ? '胜' : (r.win === false ? '负' : '—')}</b></button>`;
   }).join('');
 }
 
@@ -2796,7 +2815,10 @@ function renderReplayNote(view) {
   const el = $('#replayNote');
   if (!el) return;
   const src = view.meta && view.meta.source === 'demo' ? '演示数据（合成）' : '真实回放';
-  el.innerHTML = `<b>${esc(src)}</b> · 只在本机分析，回放文件不上传。解析不出的指标直接留空；拿不准的条目在上面的待核对里，核对前不当定论。`;
+  const geoLine = view.basis === 'geometry'
+    ? ' 这一局按<b>交火口径</b>算：国服回放目前只解得出十人位置、视角与回合边界，不含子弹与命中，所以命中率、爆头率、伤害三项不给数；「准星偏差 / 锁定时间 / 头线」取自准星压到敌方头上的那些交火窗口，口径写在指标行的说明里。'
+    : '';
+  el.innerHTML = `<b>${esc(src)}</b> · 只在本机分析，回放文件不上传。解析不出的指标直接留空；拿不准的条目在上面的待核对里，核对前不当定论。${geoLine}`;
 }
 
 function renderReplayPending(b) {
@@ -2940,7 +2962,11 @@ function renderReplay() {
   const v = r.view;
   const s = v.samples || {};
   if (meta) {
-    const bits = [`${s.rounds || 0} 回合`, `${s.shots || 0} 次开火`, `${s.moves || 0} 帧`];
+    // 交火口径下没有「开火」这个数，硬写 0 次会让人以为一枪没打。
+    const fireBit = v.basis === 'geometry'
+      ? `${s.engagements || 0} 次交火`
+      : `${s.shots || 0} 次开火`;
+    const bits = [`${s.rounds || 0} 回合`, fireBit, `${s.moves || 0} 帧`];
     if (v.meta && v.meta.map) bits.unshift(v.meta.map);
     meta.textContent = bits.join(' · ');
   }
@@ -3090,9 +3116,9 @@ function renderReplayVitals(r) {
     const noShots = !v.shots;
     const hasWindows = Number(v.roundWindows || 0) > 0;
     if (noShots && hasWindows) {
-      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界已经解出来（买枪 / 战斗 / 结算窗口都是真的）；开火与击杀这两层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。`;
+      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界都是真的。开火与命中这一层（子弹、伤害、爆头）回放里没有，所以命中率/爆头率/伤害不给数；头线、准星偏差、锁定时间改用「准星压到敌方头上的交火窗口」来算，阵亡与存活时长由位置流中断还原。`;
     } else if (noShots) {
-      note.textContent = '这份回放只解出了位置与视角：开火、击杀这两层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。';
+      note.textContent = '这份回放只解出了位置与视角：开火与命中这一层没有，枪法类指标一律不显示，也不拿估算值凑数。';
     } else {
       note.textContent = '位置与视角已解出，其余数据按实际解出的部分显示。';
     }

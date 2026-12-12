@@ -220,6 +220,10 @@ function normalizeReplay(raw = {}) {
       .filter((w) => w.startMs !== null && w.combatEndMs !== null)
       .sort((a, b) => a.index - b.index),
     rounds, moves, shots, kills, damage, abilities, economy, bomb,
+    // 几何层（core/replay-geo.js）的结果：有它且没有逐发事件时走「交火口径」。
+    // 必须透传，否则 normalizeReplay 一洗就没了，分析又会退回空表。
+    geo: raw.geo && raw.geo.ok ? raw.geo : null,
+    roundWindows: Array.isArray(raw.roundWindows) ? raw.roundWindows : [],
   };
 }
 
@@ -1075,11 +1079,108 @@ function targetsFrom(view) {
   return out.slice(0, 4);
 }
 
+
+// ---------- 几何口径（回放没有子弹事件时的替代口径） ----------
+//
+// 国服 .vrf 目前解不出逐发子弹与命中，所以「开火瞬间准星偏差」这类指标没有
+// 原始事件可用。这里的做法不是编，而是换口径：以「准星压在某个敌方头上」
+// 的交火窗口作为采样点（core/replay-geo.js 算的），同一套偏差/收敛/锁定口径
+// 照样成立，只是把「每一枪」换成「每一次交火」。界面上必须写明是哪一种口径。
+
+/** 交火窗口 → 与 aimProfile 同构的对象，渲染层和 brief 不用改。 */
+function aimProfileGeo(geo) {
+  const e = (geo && geo.engage) || {};
+  const entries = Array.isArray(e.entries) ? e.entries.slice() : [];
+  const out = {
+    available: entries.length > 0,
+    basis: 'engage',
+    shots: entries.length,
+    samples: entries.length,
+    crosshairErrorYaw: num(e.yawMinAbs),
+    crosshairErrorPitch: num(e.pitchMinAbs),
+    crosshairErrorAbs: num(e.errMinAbs),
+    headLineRate: num(e.headBandRate),
+    flickSize: roundN(avg(entries.map((x) => x.flickDeg))),
+    overshootRate: null,
+    correctionMs: num(e.lockMs) === null ? null : Math.round(e.lockMs),
+    lockRate: num(e.lockRate),
+    preAimRate: null,
+    movingRate: num(e.movingRate),
+    coverMs: num(e.coverMs) === null ? null : Math.round(e.coverMs),
+    distM: num(e.distM),
+    entries,
+  };
+  if (!out.available) out.note = '没有算出一段交火：整局准星都没压到过任何敌方头部 12° 以内。';
+  return out;
+}
+
+/** 阵亡/存活 → 与 contactProfile 同构的对象（首死率可算，补枪不可算）。 */
+function contactProfileGeo(geo) {
+  const s = (geo && geo.survival) || {};
+  const byRound = Array.isArray(s.byRound) ? s.byRound : [];
+  const entries = byRound.map((r) => ({
+    round: r.round + 1, index: r.round, side: null, win: null,
+    startMs: r.startMs, endMs: r.endMs,
+    kills: (r.ourDeaths || 0) + (r.theirDeaths || 0),
+    // 首个阵亡的时间就是「首接触」的时间锚点：没有击杀事件，但谁先倒是有真值的。
+    firstT: r.firstDeathSec === null || r.startMs === null ? null : Math.round(r.startMs + r.firstDeathSec * 1000),
+    firstIsOurs: r.firstDeathOurTeam === false,
+    firstVictimIsSelf: r.firstDeathIsSelf === true,
+    firstDtMs: r.firstDeathSec === null ? null : Math.round(r.firstDeathSec * 1000),
+    firstKiller: null,
+    tradeChances: null, trades: null,
+    deaths: [],
+    ourDeaths: r.ourDeaths, theirDeaths: r.theirDeaths,
+    selfDied: r.selfDied, selfDeathSec: r.selfDeathSec, aliveSec: r.selfAliveSec,
+  }));
+  return {
+    basis: 'geometry',
+    rounds: entries.length,
+    firstKills: null,
+    firstDeaths: num(s.firstDeathOurs),
+    firstDeathRate: num(s.firstDeathRate),
+    tradeChances: null, trades: null, tradeRate: null, tradeDelay: null, tradeGap: null,
+    selfDeaths: num(s.selfDeaths),
+    selfDeathsPerRound: num(s.selfDeathsPerRound),
+    avgAliveSec: num(s.avgAliveSec),
+    theirWipes: num(s.theirWipes),
+    ourWipes: num(s.ourWipes),
+    wipeShare: num(s.wipeShare),
+    entries,
+    tradeEntries: [],
+  };
+}
+
+/** 回合时间线：没有击杀事件就用阵亡补，标签按阵亡写。 */
+function timelineGeo(geo) {
+  const s = (geo && geo.survival) || {};
+  return (Array.isArray(s.byRound) ? s.byRound : []).map((r) => {
+    const tags = [];
+    if (r.selfDied) tags.push('第 ' + Math.round(r.selfDeathSec) + 's 阵亡');
+    if (r.firstDeathIsSelf) tags.push('首死');
+    else if (r.firstDeathOurTeam === true) tags.push('队友首死');
+    else if (r.firstDeathOurTeam === false) tags.push('首杀在我们');
+    return {
+      round: r.round + 1, index: r.round, side: null, win: null, result: null,
+      startMs: r.startMs, endMs: r.endMs,
+      durationSec: r.durationSec,
+      kills: (r.ourDeaths || 0) + (r.theirDeaths || 0),
+      myKills: null,
+      ourDeaths: r.ourDeaths, theirDeaths: r.theirDeaths,
+      selfAliveSec: r.selfAliveSec,
+      tags,
+    };
+  });
+}
+
 // ---------- 入口 ----------
 
 /** 一次算完整份回放的所有分析。 */
 function analyzeReplay(raw = {}) {
   const replay = normalizeReplay(raw);
+  const geo = replay.geo && replay.geo.ok ? replay.geo : null;
+  // 有逐发事件就按逐发算（国际服），否则走几何交火口径（国服现状）。
+  if (geo && !replay.shots.length) return analyzeReplayGeo(replay, geo);
   const aim = aimProfile(replay);
   const preAim = preAimProfile(replay);
   const contact = contactProfile(replay);
@@ -1108,6 +1209,48 @@ function analyzeReplay(raw = {}) {
   return view;
 }
 
+/** 几何口径入口：只填位置/视角/阵亡能支撑的那些项，其余留空并说明为什么。 */
+function analyzeReplayGeo(replay, geo) {
+  const aim = aimProfileGeo(geo);
+  const contact = contactProfileGeo(geo);
+  const position = positionProfile(replay);
+  const counterStrafe = counterStrafeProfile(replay);
+  const rounds = timelineGeo(geo);
+  const surv = geo.survival || {};
+  const view = {
+    meta: replay.meta,
+    players: replay.players,
+    basis: 'geometry',
+    samples: {
+      moves: replay.moves.length,
+      shots: 0,
+      kills: (geo.deaths || []).length,
+      damage: 0,
+      rounds: rounds.length,
+      viewAvailable: aim.available,
+      engagements: aim.samples,
+    },
+    aim,
+    preAim: { available: false, angles: [], firstDuelPreAimed: null, samples: 0, note: '架点角度要靠开火事件定位，这一版不算。' },
+    contact,
+    clutch: { available: false, total: 0, won: 0, winRate: null, found: [], note: '残局胜负要靠击杀归属，回放里没有，这一版不算。' },
+    economy: { available: false, rounds: [], fullBuy: 0, fullBuyWin: null, note: '回放不含购买事件，经济维度不算。' },
+    utility: { available: false, used: null, followUp: {}, note: '回放不含技能释放事件，道具维度不算。' },
+    position,
+    counterStrafe,
+    rounds,
+    geo,
+    killLog: [],
+    selfStats: {
+      kills: null, deaths: num(surv.selfDeaths), headshotKills: null, headshotRate: null,
+      kd: null, damage: null, adr: null, rounds: rounds.length,
+      aliveSec: num(surv.avgAliveSec),
+    },
+  };
+  view.targets = targetsFrom(view);
+  return view;
+}
+
 // 名字不能叫 api —— app.js 在全局顶层也声明了 const api，两个 <script> 会冲突。
 const replayApi = {
   HEAD_HEIGHT, EYE_HEIGHT, FLICK_WINDOW, PREAIM_HOLD, TRADE_WINDOW,
@@ -1116,7 +1259,7 @@ const replayApi = {
   aimProfile, preAimProfile, contactProfile, clutchProfile,
   economyProfile, utilityProfile, positionProfile, counterStrafeProfile, timeline, targetsFrom,
   STOP_SPEED, NEED_STOP_SPEED,
-  killLog, selfStats,
+  killLog, selfStats, aimProfileGeo, contactProfileGeo, timelineGeo,
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = replayApi;

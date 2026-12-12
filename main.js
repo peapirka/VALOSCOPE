@@ -143,6 +143,20 @@ function decorateReplaySlots(replay) {
 // 回放里的地图是内部代号（/Game/Maps/Jam/Jam → Jam），素材表按 assetPath 存代号。
 // 不转一层的话，热力图只能干画点、没有底图。
 let MAPS_BY_CODE = null;
+// 几何口径：回放没有逐发子弹/命中事件时，用位置与视角把阵亡、交火窗口算出来。
+// 只在主进程做（要 require），结果挂在 replay.geo 上，渲染层只读。
+const GEO = require('./core/replay-geo.js');
+function attachGeo(replay) {
+  if (!replay || replay.geo || !replay.selfGuid) return replay;
+  if ((replay.shots || []).length) return replay; // 有逐发事件就不用替代口径
+  try {
+    replay.geo = GEO.buildGeo(replay);
+  } catch (error) {
+    replay.geo = { ok: false, reason: String(error && error.message ? error.message : error) };
+  }
+  return replay;
+}
+
 function mapAssetForCode(code) {
   const c = String(code || '').toLowerCase().trim();
   if (!c) return null;
@@ -2105,6 +2119,7 @@ function registerIpc() {
     const { buildDemoReplay } = require('./core/replay-demo');
     const replay = buildDemoReplay();
     const R = require('./core/replay');
+    attachGeo(replay);
     const analysis = R.analyzeReplay(replay);
     return { ok: true, demo: true, analysis, raw: replay };
   });
@@ -2225,6 +2240,7 @@ function registerIpc() {
         filePath,
       };
     }
+    attachGeo(replay);
     const analysis = R.analyzeReplay(replay);
     return {
       ok: true,
@@ -2258,6 +2274,7 @@ function registerIpc() {
     };
     replay.meta.agent = target.agentLabel || '';
     const R = require('./core/replay');
+    attachGeo(replay);
     const analysis = R.analyzeReplay(replay);
     return {
       ok: true,

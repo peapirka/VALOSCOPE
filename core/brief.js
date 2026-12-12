@@ -124,7 +124,8 @@ function buildRounds(v) {
       index: r.index,
       round: r.index + 1,
       side: r.side,
-      win: Boolean(r.win),
+      // 三态：true 胜 / false 负 / null 没解出（回放只有阵亡，没有包与结算）。
+      win: r.win === true ? true : (r.win === false ? false : null),
       startMs: brNum(r.startMs),
       endMs: brNum(r.endMs),
       durationSec: brNum(r.durationSec),
@@ -140,7 +141,8 @@ function buildRounds(v) {
       firstDtMs: brNum(c.firstDtMs),
       tradeChances: brNum(c.tradeChances) || 0,
       trades: brNum(c.trades) || 0,
-      diedSelf,
+      diedSelf: diedSelf || c.selfDied === true,
+      selfAliveSec: brNum(r.selfAliveSec),
       preAimed: pre ? pre.aimed === true : null,
       clutch,
       tags: Array.isArray(r.tags) ? r.tags : [],
@@ -167,7 +169,7 @@ function roundLine(r) {
   if (r.tradeChances > 0) bits.push(`补枪 ${r.trades}/${r.tradeChances}`);
   if (r.diedSelf) bits.push('你阵亡');
   if (r.clutch) bits.push(`残局 1v${brNum(r.clutch.enemies) || '?'}${r.clutch.win ? ' 拿下' : ' 没拿下'}`);
-  bits.push(r.win ? '赢下' : '丢掉');
+  bits.push(r.win === null ? '结果未解出' : (r.win ? '赢下' : '丢掉'));
   return bits.join(' · ');
 }
 
@@ -621,10 +623,15 @@ function buildMetrics(v, base, recs, score) {
   // 头线率
   const hl = brNum(aim.headLineRate);
   const pitch = brNum(aim.crosshairErrorPitch);
+  // 交火口径：国服回放没有逐发子弹，采样点从「每一枪」换成「每一段交火」。
+  // 同一套偏差/头线口径仍然成立，但标签必须跟着改，不能拿「开火」冒充。
+  const geo = v.basis === 'geometry';
   push({
-    key: 'headline', label: '开火头线率', value: hl, unit: '%', decimals: 0,
-    definition: `算法：开火瞬间准星俯仰与「准星→目标头部」俯仰之差 ≤${CAL.headBandDeg}° 的枪数 ÷ 有目标位置的枪数；头部按身高 ${CAL.headM}m、眼高 ${CAL.eyeM}m 折算。数据源：aim.headLineRate。`,
-    plain: '开枪那一下，准星是不是已经在头上。',
+    key: 'headline', label: geo ? '交火头线率' : '开火头线率', value: hl, unit: '%', decimals: 0,
+    definition: geo
+      ? `算法：把准星压到某个敌方头部（yaw 与 pitch 合成夹角 ≤${CAL.headBandDeg + 8}°、距离 ≤45m、连续 ≥250ms）算一段交火；每段取误差最小的那一帧，俯仰误差 ≤${CAL.headBandDeg}° 的段数 ÷ 交火段数。头部按身高 ${CAL.headM}m、眼高 ${CAL.eyeM}m 折算。数据源：aim.headLineRate（交火口径）。`
+      : `算法：开火瞬间准星俯仰与「准星→目标头部」俯仰之差 ≤${CAL.headBandDeg}° 的枪数 ÷ 有目标位置的枪数；头部按身高 ${CAL.headM}m、眼高 ${CAL.eyeM}m 折算。数据源：aim.headLineRate。`,
+    plain: geo ? '跟人对上枪的过程中，准星最后有没有落在头上。' : '开枪那一下，准星是不是已经在头上。',
     baseline: null,
     cause: pitch === null ? null
       : (pitch >= 2.5 ? `准星平均低 ${brRound(pitch)}°，等于压着枪口看地`
@@ -637,7 +644,9 @@ function buildMetrics(v, base, recs, score) {
   const errAbs = brNum(aim.crosshairErrorAbs);
   push({
     key: 'errYaw', label: '水平预瞄偏差', value: errAbs, unit: '°', decimals: 1,
-    definition: '算法：开火瞬间准星朝向与「准星→目标」真实方位的水平夹角，逐枪取绝对值后求均值。数据源：aim.crosshairErrorAbs。',
+    definition: geo
+      ? '算法：每一段交火里误差最小的那一帧，准星朝向与「准星→目标头部」真实方位的水平夹角绝对值，再对全部交火段求均值。数据源：aim.crosshairErrorAbs（交火口径）。'
+      : '算法：开火瞬间准星朝向与「准星→目标」真实方位的水平夹角，逐枪取绝对值后求均值。数据源：aim.crosshairErrorAbs。',
     plain: '开枪那一刻，准星横向偏了多少度。',
     baseline: null,
     cause: errAbs === null ? null : (errAbs >= 4 ? '横向偏得多，属于先找人再开枪' : '横向基本到位'),
@@ -647,7 +656,9 @@ function buildMetrics(v, base, recs, score) {
   // 垂直偏差
   push({
     key: 'errPitch', label: '垂直预瞄偏差', value: brNum(aim.crosshairErrorPitch), unit: '°', decimals: 1,
-    definition: `算法：开火瞬间准星俯仰 − 目标头部俯仰，带符号求均值；正值＝准星偏低。头部高度按 ${CAL.headM}m、眼高 ${CAL.eyeM}m 计算。数据源：aim.crosshairErrorPitch。`,
+    definition: geo
+      ? `算法：每一段交火里误差最小的那一帧，准星俯仰 − 目标头部俯仰，带符号求均值；正值＝准星偏低。头部高度按 ${CAL.headM}m、眼高 ${CAL.eyeM}m 计算。数据源：aim.crosshairErrorPitch（交火口径）。`
+      : `算法：开火瞬间准星俯仰 − 目标头部俯仰，带符号求均值；正值＝准星偏低。头部高度按 ${CAL.headM}m、眼高 ${CAL.eyeM}m 计算。数据源：aim.crosshairErrorPitch。`,
     plain: '准星压得低，还是抬得高。',
     baseline: null,
     cause: null,
@@ -668,8 +679,10 @@ function buildMetrics(v, base, recs, score) {
 
   // 到位到开火
   push({
-    key: 'correction', label: '停稳到开火', value: brNum(aim.correctionMs), unit: 'ms', decimals: 0,
-    definition: `算法：准星最后一次进入目标 ±${CAL.preaimTolDeg}° 内，到实际开火的间隔，求均值。数据源：aim.correctionMs。`,
+    key: 'correction', label: geo ? '锁定耗时' : '停稳到开火', value: brNum(aim.correctionMs), unit: 'ms', decimals: 0,
+    definition: geo
+      ? '算法：每一段交火从准星进入 12° 门限，到误差收敛进 3° 的间隔，求均值。数据源：aim.correctionMs（交火口径）。'
+      : `算法：准星最后一次进入目标 ±${CAL.preaimTolDeg}° 内，到实际开火的间隔，求均值。数据源：aim.correctionMs。`,
     plain: '停稳之后隔多久才开枪。',
     baseline: null,
     cause: null,
@@ -725,18 +738,24 @@ function buildMetrics(v, base, recs, score) {
   });
 
   // 本人首杀
+  // 首杀：交火口径下只知道「谁先倒」，不知道是谁开的枪，
+  // 所以只能说「我方首杀回合」，不能说「本人首杀」——这一句错了整页都在骗人。
   const selfFirstKills = recs.filter((r) => r.firstIsOurs).length;
   push({
-    key: 'firstKills', label: '本人首杀', value: rounds ? selfFirstKills : null, unit: '次', decimals: 0,
-    definition: '算法：本局第一个击杀由我方完成的回合数；有 isSelf 标记时只算本人拿的。数据源：contact.entries[].firstIsOurs。',
+    key: 'firstKills', label: geo ? '我方首杀回合' : '本人首杀', value: rounds ? selfFirstKills : null, unit: '次', decimals: 0,
+    definition: geo
+      ? '算法：该回合第一个阵亡的人属于敌方 → 记「我方先拿到人数优势」。回放没有击杀归属，所以只到队伍这一级，不归到个人。数据源：contact.entries[].firstIsOurs（交火口径）。'
+      : '算法：本局第一个击杀由我方完成的回合数；有 isSelf 标记时只算本人拿的。数据源：contact.entries[].firstIsOurs。',
     plain: '谁先帮队伍拿到人数优势。',
     baseline: brNum(base && base.firstKills),
-    cause: selfFirstKills === 0
-      ? '这局没抢到首杀，第一接触基本都是对面先手'
-      : (selfFirstKills >= 3 && selfFirstKills >= (fk || 0)
-        ? `队伍 ${fk ?? 0} 次首杀里 ${selfFirstKills} 次是你拿的：第一枪靠你开，代价是没人替你补第二枪`
-        : `队伍 ${fk ?? 0} 次首杀，你占 ${selfFirstKills} 次`),
-    note: `队伍首杀 ${fk ?? 0} 次`,
+    cause: geo
+      ? (selfFirstKills === 0 ? '一局下来没有一回合是敌方先倒，第一接触全被对面拿走' : `${rounds} 回合里 ${selfFirstKills} 回合是敌方先倒（队伍层面，不归到个人）`)
+      : (selfFirstKills === 0
+        ? '这局没抢到首杀，第一接触基本都是对面先手'
+        : (selfFirstKills >= 3 && selfFirstKills >= (fk || 0)
+          ? `队伍 ${fk ?? 0} 次首杀里 ${selfFirstKills} 次是你拿的：第一枪靠你开，代价是没人替你补第二枪`
+          : `队伍 ${fk ?? 0} 次首杀，你占 ${selfFirstKills} 次`)),
+    note: geo ? `${selfFirstKills} / ${rounds} 回合` : `队伍首杀 ${fk ?? 0} 次`,
     anchors: recs.filter((r) => r.firstIsOurs).slice(0, 3).map((r) => mkAnchor(r, r.firstT)),
   });
 
