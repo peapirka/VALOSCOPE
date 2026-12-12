@@ -37,7 +37,7 @@ const PAGE_META = {
   overview: ['PERFORMANCE OVERVIEW', '战绩总览', '把每一局，变成下一步变强的线索。'],
   matches: ['MATCH HISTORY', '对战记录', '每一场的胜负、枪感与成长，都留在这里。'],
   deep: ['DEEP REVIEW', '深度复盘', '这局怎么输的、死在谁手上，逐回合给你答案。'],
-  replay: ['REPLAY ANALYTICS', '录像分析', '把回放拆成逐帧视角与决策，看清每一次开枪。'],
+  replay: ['REPLAY ANALYTICS', '录像分析', '把回放拆成位置、视角与回合：能算的给数，算不了的说清为什么。'],
   maps: ['MAP ANALYTICS', '地图分析', '找到你的主场，也找到最需要练的那张图。'],
   agents: ['AGENT ANALYTICS', '英雄分析', '用数据看清，谁才是你的本命英雄。'],
   career: ['CAREER ARCHIVE', '生涯档案', '所有赛季、所有段位，都留在这份档案里。'],
@@ -2268,7 +2268,7 @@ function renderReplayNotice() {
   el.hidden = false;
   if (r.demo) {
     el.className = 'replay-notice demo';
-    el.innerHTML = `<b>演示数据</b> · 这是一份合成的示例回放，用来展示录像分析的完整能力，不是真实对局。要分析自己的回放，请点「选择 .vrf 回放」。`;
+    el.innerHTML = `<b>演示数据</b> · 这是一份<b>合成</b>的示例回放（10 个虚构玩家、每回合写死的剧本），不是真实对局。里面的命中、爆头、伤害、补枪、残局、经济全是编的——真实国服回放读不出这几项，只会留空。要分析自己的回放，点「选择 .vrf 回放」。`;
   } else {
     el.className = 'replay-notice';
     let html = `<b>真实回放</b> · ${esc(r.fileName || '本地 .vrf')}。`;

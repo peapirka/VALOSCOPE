@@ -266,16 +266,17 @@
 
           <div class="replay-empty panel" id="replayEmpty">
             <div class="replay-empty-icon" data-icon="target"></div>
-            <h3>把一场对局，拆到每一次开枪</h3>
+            <h3>把一场对局，拆到每一个回合</h3>
             <p>选择游戏自动录下的 <code>.vrf</code> 回放：国服（WeGame）在 <code>\WeGameApps\rail_apps\无畏契约…\live\ShooterGame\Saved\Demos</code>，国际版在 <code>%LOCALAPPDATA%\VALORANT\Saved\Demos</code>。程序会自动找到这两个位置，并记住你上次用过的目录，下次直接停在那里。</p>
-            <p>逐帧分析你的准星摆放、头线、拉枪、预瞄、补枪与残局决策。</p>
-            <p class="replay-empty-note">回放格式由社区逆向、Riot 未公开，可能随游戏版本失效；解不出的字段一律留空，不用估算值冒充。想先看效果？点「载入演示回放」。</p>
+            <p><b>真实国服回放现在能算：</b>十人位置与视角、回合边界、阵亡与存活、交火窗口、首死与首杀归属、站位热力图。</p>
+            <p><b>国服回放里读不出来的：</b>逐发子弹与命中、爆头率、伤害、补枪、残局胜负、经济与道具。这几项会直接留空，不拿估算值凑数。</p>
+            <p class="replay-empty-note">回放格式由社区逆向、Riot 未公开，可能随游戏版本失效。想先看完整界面长什么样，点「载入演示回放」——那是一份<b>合成</b>的对局，上面读不出来的那几项在里面是写死的剧本，能显示，但不代表真实回放能算。</p>
             <div class="replay-diagnostic" id="replayDiagnostic" hidden>
               <b class="replay-diag-title" id="replayDiagTitle"></b>
               <p class="replay-diag-hint" id="replayDiagHint"></p>
             </div>
             <div class="replay-cap-grid">
-              <span>一句话诊断与评分</span><span>头线率 / 预瞄偏差</span><span>拉枪过冲</span><span>补枪与首杀</span><span>残局逐局卡片</span><span>经济与道具</span><span>站位与死亡点</span><span>回合 / 逐枪联动</span>
+              <span>一句话诊断与评分</span><span>交火头线率 / 预瞄偏差</span><span>锁定耗时</span><span>首死与存活</span><span>回合时间线</span><span>站位热力图</span><span>逐次交火明细</span><span>回合 / 交火联动</span>
             </div>
           </div>
 
