@@ -1394,6 +1394,43 @@ function orientPoint(point, orientation) {
   }
 }
 
+// 回放里的角色坐标和官方 API 不是同一个原点：官方只给了每张图的 scale，
+// 拿 scale 直接投会把整片点云推到图外（实测只有两成落在地图上）。
+// 每张图的「朝向 + 各轴缩放 + 平移」由 scripts/calibrate-world-map.py 用官方 callouts
+// 对着小地图 alpha 拟合出来，落到 assets/world-calib.json；运行时只读不算、也不现猜。
+// 没有标定的图返回 null，调用方就别铺底图。
+const WORLD_TRANSFORMS = {
+  none: (u, v) => ({ x: u, y: v }),
+  r180: (u, v) => ({ x: 1 - u, y: 1 - v }),
+  cw: (u, v) => ({ x: v, y: 1 - u }),
+  ccw: (u, v) => ({ x: 1 - v, y: u }),
+  mirrorX: (u, v) => ({ x: 1 - u, y: v }),
+  mirrorY: (u, v) => ({ x: u, y: 1 - v }),
+  transpose: (u, v) => ({ x: v, y: u }),
+  antitranspose: (u, v) => ({ x: 1 - v, y: 1 - u }),
+};
+
+function worldPoint(x, y, mapMeta, calib) {
+  if (!mapMeta || !calib || !calib.orientation) return null;
+  const fn = WORLD_TRANSFORMS[calib.orientation];
+  if (!fn) return null;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  const mx = Number(mapMeta.xMultiplier);
+  const my = Number(mapMeta.yMultiplier);
+  if (!Number.isFinite(mx) || !Number.isFinite(my) || mx === 0 || my === 0) return null;
+  const u = px * mx + Number(mapMeta.xScalarToAdd || 0);
+  const v = py * my + Number(mapMeta.yScalarToAdd || 0);
+  const rotated = fn(u, v);
+  const sx = Number.isFinite(Number(calib.scaleX)) ? Number(calib.scaleX) : 1;
+  const sy = Number.isFinite(Number(calib.scaleY)) ? Number(calib.scaleY) : 1;
+  const dx = rotated.x * sx + Number(calib.offsetX || 0);
+  const dy = rotated.y * sy + Number(calib.offsetY || 0);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx < 0 || dx > 1 || dy < 0 || dy > 1) return null;
+  return { x: dx, y: dy };
+}
+
 // 64x64 小地图遮罩：把落在灰色地图轮廓外的点丢掉，避免热力晕染到白底。
 function maskContains(mask, x, y) {
   if (!mask || !Array.isArray(mask)) return true;
@@ -1843,7 +1880,7 @@ const analytics = {
   parseStartedAt, isoStartedAt, normalizeMode, normalizeScoreboard,
   estimateAcs, estimateAdr, estimateKast, performanceRating, seasonForStartedAt, seasonLabel,
   registerSeasonLabels, shortSeasonName, validAcs, validKast, collectWeaponStats,
-  eventLocations, mapBounds, mapPoint, orientPoint, heatmapPoints, maskContains,
+  eventLocations, mapBounds, mapPoint, orientPoint, worldPoint, heatmapPoints, maskContains,
   recentPositionModel, stabilityModel, kastPoint, POSITION_WEIGHTS, POSITION_BENCH,
   SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
 };

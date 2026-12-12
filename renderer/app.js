@@ -65,7 +65,18 @@ const state = {
   heatmapMode: 'kill',
   scoreboards: new Map(),
   // 录像分析页状态：只保存最近一次载入的分析结果，不写盘（回放可能几十 MB）。
-  replay: { view: null, raw: null, info: null, demo: false, fileName: '', loading: false },
+  replay: {
+    view: null, raw: null, info: null, demo: false, fileName: '', loading: false,
+    previous: null, focusRound: null, focusT: null, focusStartMs: null,
+    shotMode: 'focus', savedScore: false, brief: null, checks: {}, scoreOpen: false,
+    // 基准线与分组：group='all' 表示不分组的平铺，其余按 core/reference 的 key 过滤；
+    // rank 是段位参考带的段位；refOpen 控制参考值说明是否展开。
+    group: 'all', rank: 'plat', refOpen: false, archive: [], archiveId: '',
+    // 回放目录环境：last 是上次解析过的文件（主进程记住路径），dirs 是自动探测到的 Demos 目录。
+    env: null, envLoaded: false,
+    // 认人：自动认出来时 identity 有来源说明；认不出时 needSelf=true 并把十人槽位摆出来。
+    needSelf: false, slots: [], identity: null, identityNote: '',
+  },
 };
 
 // 数据版本号：每次 setState（同步落盘 / 导入 / 演示数据）自增，
@@ -148,6 +159,8 @@ function createPreviewApi() {
       return { ok: true, demo: true, analysis: lib.analyzeReplay(replay), raw: replay };
     },
     replayParse: async () => { throw new Error('浏览器预览模式无法读取回放文件，请使用桌面版。'); },
+    // 预览模式没有主进程，扫不了盘，直接返回空结果让界面隐藏这条。
+    replayEnv: async () => ({ ok: true, dirs: [], last: null }),
     exportReport: async () => { throw new Error('浏览器预览模式无法生成报告，请使用桌面版。'); },
     minimize: () => {}, maximize: () => {}, close: () => {},
     onWegameQrCreated: noopEvent, onWegameQrStatus: noopEvent, onWegameSyncProgress: noopEvent,
@@ -2267,221 +2280,638 @@ function renderReplayNotice() {
   }
 }
 
-function renderReplayKpis(view) {
-  const el = $('#replayKpis');
-  if (!el) return;
-  const aim = view.aim || {};
-  const s = view.samples || {};
-  const kpis = [
-    { label: '开火瞬间头线率', value: aim.headLineRate === null ? '—' : fmtNum(aim.headLineRate, 0, '%'), tone: aim.available ? (aim.headLineRate >= 50 ? 'up' : '') : '' },
-    { label: '首杀 / 首死', value: `${view.contact?.firstKills ?? 0} / ${view.contact?.firstDeaths ?? 0}`, tone: '' },
-    { label: '队友补枪率', value: view.contact?.tradeRate === null ? '—' : fmtNum(view.contact.tradeRate, 0, '%'), tone: '' },
-    { label: '残局胜率', value: view.clutch?.winRate === null ? '—' : fmtNum(view.clutch.winRate, 0, '%'), tone: '' },
-  ];
-  el.innerHTML = kpis.map((k) => `<div class="replay-kpi ${k.tone}"><span>${esc(k.label)}</span><b>${k.value}</b></div>`).join('');
+// ---------- 教练简报：首屏 5 项 + 指标表 + 残局卡 ----------
+
+function mmss(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n < 0) return '';
+  const m = Math.floor(n / 60);
+  const s2 = Math.round(n % 60);
+  return `${m}:${String(s2).padStart(2, '0')}`;
 }
 
-function renderReplayAim(view) {
-  const el = $('#replayAimBody');
-  if (!el) return;
-  const aim = view.aim || {};
-  if (!aim.available) {
-    el.innerHTML = `<p class="replay-empty-inline">${esc(aim.note || '该回放没有视角数据，准星与头线分析不可用。')}</p>`;
-    return;
+function anchorChips(anchors, limit = 3) {
+  const seen = new Set();
+  const uniq = (anchors || []).filter((a) => {
+    const key = `${a.round}:${a.t}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return uniq.slice(0, limit).map((a) => {
+    const label = `R${a.round}${a.atSec === null || a.atSec === undefined ? '' : ` · ${mmss(a.atSec)}`}`;
+    return `<button type="button" class="anchor-chip" data-jump-round="${a.round}" data-jump-t="${a.t === null || a.t === undefined ? '' : a.t}">${esc(label)}</button>`;
+  }).join('');
+}
+
+function dataChip(id) {
+  if (!id) return '';
+  const ids = String(id).split('/').map((x) => x.trim()).filter(Boolean);
+  return ids.map((one) => `<button type="button" class="data-chip" data-data-id="${esc(one)}">数据 ${esc(one)}</button>`).join('');
+}
+
+// 事实 / 推断 / 建议：三型分开写，不许糊成一段。
+// provisional 标记来自「待核对」：未核验的内容只能标着走，不能当定论。
+function tripleBlock(fact, inferred, advice, opts) {
+  const o = opts || {};
+  const rows = [];
+  const flags = (badge, prov) => `<span class="triple-flags"><span class="triple-badge">${badge}</span>${prov ? '<span class="prov-badge">待核对</span>' : ''}</span>`;
+  if (fact) {
+    rows.push(`<div class="triple-row fact">${flags('事实', o.factProvisional)}<p>${esc(fact.text)}</p><span class="triple-side">${anchorChips(fact.anchors)}${dataChip(fact.dataId)}</span></div>`);
   }
-  const sign = (v) => (v === null ? '—' : `${v > 0 ? '+' : ''}${Number(v).toFixed(1)}°`);
-  let html = '<div class="deep-block-pair"><div>';
-  html += replayBlock('水平偏差均值', sign(aim.crosshairErrorYaw), aim.samples ? `${aim.samples} 枪` : '');
-  html += replayBlock('垂直偏差均值', sign(aim.crosshairErrorPitch), '');
-  html += '</div><div>';
-  html += replayBlock('开火头线率', aim.headLineRate === null ? '—' : fmtNum(aim.headLineRate, 0, '%'), '落头线附近');
-  html += replayBlock('拉枪幅度', aim.flickSize === null ? '—' : fmtNum(aim.flickSize, 0, '°'), '开火前 0.9s');
-  html += '</div></div>';
-  html += replayBlock('拉枪过冲占比', aim.overshootRate === null ? '—' : fmtNum(aim.overshootRate, 0, '%'), '拉过头');
-  html += replayBlock('到位到开火', fmtMs(aim.correctionMs), '修正耗时');
-  el.innerHTML = html;
-}
-
-function renderReplayPreAim(view) {
-  const el = $('#replayPreAimBody');
-  const flag = $('#replayPreAimFlag');
-  if (!el) return;
-  const p = view.preAim || {};
-  if (!p.available) {
-    el.innerHTML = `<p class="replay-empty-inline">${esc(p.note || '无视角数据，架点分析不可用。')}</p>`;
-    if (flag) flag.textContent = '不可用';
-    return;
+  if (inferred) {
+    rows.push(`<div class="triple-row inferred">${flags('推断', o.inferredProvisional)}<p>${esc(inferred.text)}</p><span class="triple-side">${dataChip(inferred.dataId)}</span></div>`);
   }
-  if (flag) flag.textContent = `${p.samples || 0} 帧`;
-  let html = replayBlock('首波交火前已架好', p.firstDuelPreAimed === null ? '—' : fmtNum(p.firstDuelPreAimed, 0, '%'), '前 1 秒');
-  html += '<h4 style="margin:8px 0 4px;font-size:calc(10px * var(--font-scale,1));font-weight:800">主要架枪朝向</h4>';
-  if (!p.angles.length) html += '<p class="replay-empty-inline">没有可统计的稳定朝向。</p>';
-  else {
-    html += p.angles.map((a) => replayBlock(`${a.angle}°`, fmtNum(a.share, 0, '%'), `停留 ${Math.round(a.holdMs / 1000)}s`)).join('');
+  if (advice) {
+    rows.push(`<div class="triple-row advice">${flags('建议', false)}<p>${esc(advice.text)}</p></div>`);
   }
-  el.innerHTML = html;
+  return `<div class="triple">${rows.join('')}</div>`;
 }
 
-function renderReplayContact(view) {
-  const el = $('#replayContactBody');
-  if (!el) return;
-  const c = view.contact || {};
-  let html = replayBlock('首杀 / 首死', `${c.firstKills ?? 0} / ${c.firstDeaths ?? 0}`, '本场');
-  html += replayBlock('Trade 换掉率', c.tradeRate === null ? '—' : fmtNum(c.tradeRate, 0, '%'), `${c.trades || 0}/${c.tradeChances || 0}`);
-  html += replayBlock('补枪延迟', fmtMs(c.tradeDelay), '队友换人');
-  el.innerHTML = html;
+function replayBaselineInfo() {
+  const lib = window.ValoBaseline;
+  if (!lib || typeof lib.baselineFrom !== 'function') return null;
+  const matches = (state.data && state.data.matches) || [];
+  try { return lib.baselineFrom(matches, 10); } catch (_) { return null; }
 }
 
-function renderReplayClutch(view) {
-  const el = $('#replayClutchBody');
-  if (!el) return;
-  const c = view.clutch || {};
-  let html = replayBlock('残局次数 / 拿下', `${c.total || 0} / ${c.won || 0}`, '1vX 且队友全灭');
-  if (c.forcedDuels) html += replayBlock('低期望强开', `${c.forcedDuels}`, '1v3+ 未下包就找人');
-  if (c.lateAggression) html += replayBlock('读秒才接战', `${c.lateAggression}`, '最后 15 秒');
-  if (!c.found || !c.found.length) {
-    html += '<p class="replay-empty-inline" style="margin-top:8px">这场没有进入 1vX 残局的回合。</p>';
-  } else {
-    html += '<div style="margin-top:8px">';
-    for (const f of c.found.slice(0, 6)) {
-      const v = f.verdict || { tone: 'muted', label: '—', why: '' };
-      html += `<div class="replay-clutch tone-${esc(v.tone)}"><div class="replay-clutch-head"><b>第 ${f.round} 回合</b><span class="replay-verdict">${esc(v.label)}</span><span>1v${f.enemies} · 剩 ${f.timeLeftSec}s · ${f.planted ? '已下包' : '未下包'} · ${f.win ? '拿下' : '丢掉'}</span></div><p>${esc(v.why)}</p></div>`;
+// ---------------------------------------------------------------------------
+// 回放档案：每分析完一份回放，把 22 项指标的数值存本地。
+// 累积到 ≥3 份，逐枪类指标（预瞄/头线/补枪/急停）就有了真基线——
+// WeGame 永远不给这些数，只能靠自己的历史回放攒。
+// ---------------------------------------------------------------------------
+const REPLAY_ARCHIVE_KEY = 'valoscope.replay.archive';
+const REPLAY_ARCHIVE_MAX = 60;
+
+function readReplayArchive() {
+  try {
+    const raw = localStorage.getItem(REPLAY_ARCHIVE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) { return []; }
+}
+
+function writeReplayArchive(entry) {
+  if (!entry || !entry.id || !entry.metrics) return;
+  try {
+    const list = readReplayArchive().filter((e) => e.id !== entry.id);
+    list.push(entry);
+    // 只留最近的，localStorage 不是数据库。
+    const trimmed = list.sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).slice(-REPLAY_ARCHIVE_MAX);
+    localStorage.setItem(REPLAY_ARCHIVE_KEY, JSON.stringify(trimmed));
+  } catch (_) {}
+}
+
+/** 当前回放的身份：文件名 + 时长，用来避免同一份回放重复入档。 */
+function replayArchiveId(v) {
+  const meta = v.meta || {};
+  return [state.replay.fileName || 'demo', meta.lengthMs || 0, (v.rounds || []).length].join('@');
+}
+
+/** 组装档案 → 自我基线。地图/英雄能对上就收窄，对不上退回全量。 */
+function replayArchiveBaseline() {
+  const lib = window.ValoReference;
+  if (!lib || typeof lib.archiveBaseline !== 'function') return null;
+  const v = state.replay.view || {};
+  const meta = v.meta || {};
+  return lib.archiveBaseline(readReplayArchive(), {
+    limit: 10,
+    map: meta.map || '',
+    agent: meta.agent || '',
+    currentId: replayArchiveId(v),
+  });
+}
+
+function replayRankKey() {
+  return state.replay.rank || 'plat';
+}
+
+function readPrevReplayScore() {
+  try {
+    const raw = localStorage.getItem('valoscope.replay.lastRun');
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    // 兼容旧格式（只存了 score）与新格式（value + parts）。
+    const n = Number(obj && (obj.value !== undefined ? obj.value : obj.score));
+    if (!Number.isFinite(n)) return null;
+    return { value: n, parts: Array.isArray(obj.parts) ? obj.parts : null, at: obj.at || '' };
+  } catch (_) { return null; }
+}
+
+function writePrevReplayScore(score, parts) {
+  try {
+    localStorage.setItem('valoscope.replay.lastRun', JSON.stringify({
+      value: score,
+      // 存维度贡献，下一局才能算出「涨在哪一项」。
+      parts: (parts || []).map((p) => ({ key: p.key, label: p.label, points: p.points, note: p.note })),
+      at: new Date().toISOString(),
+    }));
+  } catch (_) {}
+}
+
+function provBadge(on, text = '待核对') {
+  return on ? `<span class="prov-badge" title="依赖未核对的数据，核对前不作定论">${esc(text)}</span>` : '';
+}
+
+function renderReplayBrief(b) {
+  const head = $('#briefHeadline');
+  if (head) head.textContent = b.headline.text;
+  const anchors = $('#briefAnchors');
+  if (anchors) anchors.innerHTML = `${provBadge(b.headline.provisional)}${anchorChips(b.headline.anchors)}${dataChip(b.headline.dataId)}`;
+
+  const score = $('#briefScore');
+  if (score) {
+    const s = b.score;
+    let delta = `<span class="brief-delta flat">${esc(s.deltaNote)}</span>`;
+    if (s.delta !== null && s.delta !== undefined) {
+      const cls = s.delta > 0 ? 'up' : (s.delta < 0 ? 'down' : 'flat');
+      delta = `<span class="brief-delta ${cls}">${s.delta > 0 ? '+' : ''}${s.delta}</span><span class="brief-delta-note">较上一局</span>`;
     }
-    html += '</div>';
+    const parts = (s.parts || []).map((p) => `
+      <div class="score-part"><span>${esc(p.label)}</span><span class="score-part-bar"><i style="width:${Math.max(2, Math.min(100, p.score))}%"></i></span><b>${p.score}</b></div>`).join('');
+    score.innerHTML = `
+      <div class="brief-score-num"><b>${s.value === null ? '—' : s.value}</b><span>/100</span>${provBadge(s.provisional)}</div>
+      <div class="brief-score-band">${esc(s.band || '样本不足')}</div>
+      <div class="brief-score-delta">${delta}</div>
+      <div class="brief-score-parts">${parts}</div>
+      <div class="brief-score-cov">数据覆盖 ${s.coverage}%${s.coverage < 100 ? '（缺项已剔除）' : ''}</div>
+      <button type="button" class="score-toggle" data-score-toggle="1" aria-expanded="false">看构成</button>`;
   }
-  el.innerHTML = html;
-}
+  renderScoreBreakdown(b);
 
-function renderReplayEcon(view) {
-  const el = $('#replayEconBody');
-  const flag = $('#replayEconFlag');
-  if (!el) return;
-  const e = view.econ || view.economy || {};
-  if (flag) flag.textContent = `${e.rounds || 0} 回合样本`;
-  let html = replayBlock('全起 / 半起 / eco', `${e.fullBuy || 0} / ${e.halfBuy || 0} / ${e.eco || 0}`, '按消费分档');
-  html += replayBlock('全起回合胜率', e.fullBuyWin === null || e.fullBuyWin === undefined ? '—' : fmtNum(e.fullBuyWin, 0, '%'), `${e.fullBuy || 0} 回合`);
-  const u = view.utility || {};
-  html += `<h4 style="margin:8px 0 4px;font-size:calc(10px * var(--font-scale,1));font-weight:800">道具</h4>`;
-  html += replayBlock('使用次数', `${u.used || 0}`, Object.keys(u.byKind || {}).length ? Object.entries(u.byKind).map(([k, v]) => `${k} ${v}`).join(' · ') : '');
-  html += replayBlock('道具后接战', u.avgToContactMs === null ? '—' : fmtMs(u.avgToContactMs), '平均间隔');
-  el.innerHTML = html;
-}
-
-function renderReplayPos(view) {
-  const el = $('#replayPosBody');
-  if (!el) return;
-  const p = view.position || {};
-  let html = replayBlock('有效位置帧', `${p.samples || 0}`, `网格 ${p.gridSize || 800}`);
-  html += replayBlock('本人阵亡点', `${(p.deaths || []).length}`, '热力取前 40 格');
-  if (p.cells && p.cells.length) {
-    html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:4px">';
-    html += p.cells.slice(0, 16).map((c) => `<span class="deep-round-chip" title="帧数 ${c.count}">(${c.x},${c.y})</span>`).join('');
-    html += '</div>';
+  const issue = $('#briefIssue');
+  if (issue) {
+    issue.innerHTML = b.topIssue
+      ? `<div class="brief-block-head"><span class="brief-block-label">最严重的问题</span><h4>${esc(b.topIssue.title)}</h4></div>${tripleBlock(b.topIssue.fact, b.topIssue.inferred, b.topIssue.advice, { factProvisional: b.topIssue.provisional, inferredProvisional: b.topIssue.inferredProvisional })}`
+      : `<div class="brief-block-head"><span class="brief-block-label">最严重的问题</span><h4>${(b.suppressed || []).length ? '已被你的核对结果排除' : '没有可判定的问题'}</h4></div><p class="brief-empty">${(b.suppressed || []).length ? esc(b.suppressed[0]) : '这份回放缺关键数据，宁可不给结论。'}</p>`;
   }
-  el.innerHTML = html;
+
+  const ev = $('#briefEvidence');
+  if (ev) {
+    ev.innerHTML = b.evidence.length
+      ? `<span class="brief-block-label">证据</span><div class="evidence-row">${b.evidence.map((e, i) => `
+        <div class="evidence-card">
+          <span class="evidence-index">证据 ${i + 1} ${provBadge(e.provisional)}</span>
+          <div class="evidence-main"><b>${esc(e.label)}</b><span class="evidence-value">${esc(e.value)}</span></div>
+          ${e.note ? `<span class="evidence-note">${esc(e.note)}</span>` : ''}
+          <div class="evidence-foot">${anchorChips(e.anchors, 2)}${dataChip(e.dataId)}</div>
+        </div>`).join('')}</div>`
+      : '';
+  }
+
+  const goal = $('#briefGoal');
+  if (goal) {
+    const g = b.goal;
+    goal.innerHTML = g
+      ? `<div class="brief-block-head"><span class="brief-block-label">下一场唯一目标</span>${dataChip(g.dataId)}</div>
+        <div class="goal-main"><b>${esc(g.label)}</b><span class="goal-num">${g.current}${esc(g.unit)} <i>→</i> ${g.goal}${esc(g.unit)}</span></div>
+        <p class="goal-arithmetic">${esc(g.arithmetic)}</p>
+        <p class="goal-how">${esc(g.how)}</p>
+        <p class="goal-base">${g.baseline === null || g.baseline === undefined ? '本项没有近 10 场对照，只按本场定目标。' : `历史参照：${esc(g.baselineNote)}`}</p>
+        <div class="goal-anchors">${anchorChips(g.anchors, 2)}</div>`
+      : '';
+    goal.hidden = !g;
+  }
+
 }
 
-function renderReplayShots(view) {
+// 总分构成：点开看每一维的分、权重、贡献，以及与上一局相比的涨跌来源。
+function renderScoreBreakdown(b) {
+  const el = $('#scoreBreakdown');
+  if (!el) return;
+  const bd = (b.score && b.score.breakdown) || null;
+  if (!bd || !(bd.parts || []).length) { el.innerHTML = ''; el.hidden = true; return; }
+  const rows = bd.parts.map((p) => `
+    <div class="bd-row">
+      <span class="bd-name">${esc(p.label)}${provBadge(p.provisional)}</span>
+      <span class="bd-score">${p.score}</span>
+      <span class="bd-weight">×${p.weight}%</span>
+      <span class="bd-points">${p.points}</span>
+      <span class="bd-note">${esc(p.note || '')}</span>
+      <span class="bd-anchors">${anchorChips(p.anchors, 2)}${dataChip(p.dataId)}</span>
+    </div>`).join('');
+  const dropped = (bd.dropped || []).length
+    ? `<p class="bd-drop">缺项（权重已剔除）：${bd.dropped.map((d) => `${esc(d.label)} — ${esc(d.why)}`).join('；')}</p>`
+    : '';
+  const delta = bd.deltaParts && bd.deltaParts.length
+    ? `<div class="bd-delta"><b>较上一局涨跌来源</b>${bd.deltaParts.map((d) => `
+        <span class="bd-delta-row ${d.points > 0 ? 'up' : (d.points < 0 ? 'down' : 'flat')}"><i>${esc(d.label)}</i><b>${d.points > 0 ? '+' : ''}${d.points}</b><em>${esc(d.note)}</em></span>`).join('')}
+        <p class="bd-delta-sum">${esc(bd.deltaSource)}</p></div>`
+    : `<p class="bd-delta-none">${b.score.delta === null || b.score.delta === undefined ? '没有上一局可对比，涨跌来源留空。' : '上一局没有存下维度贡献，只能给总分差。'}</p>`;
+  el.innerHTML = `
+    <div class="bd-head"><b>总分构成</b><span>${b.score.value === null ? '—' : b.score.value} / 100 · 覆盖 ${bd.coverage}%</span></div>
+    <div class="bd-table">
+      <div class="bd-row head"><span>维度</span><span>维度分</span><span>权重</span><span>贡献</span><span>依据</span><span>定位</span></div>
+      ${rows}
+    </div>
+    ${dropped}${delta}`;
+  // 默认收起：首屏只留分数，构成由用户点开。
+  const open = Boolean(state.replay && state.replay.scoreOpen);
+  el.hidden = !open;
+  const btn = $('#briefScore [data-score-toggle]');
+  if (btn) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.textContent = open ? '收起构成' : '看构成';
+  }
+}
+
+function renderReplaySides(b) {
+  const el = $('#replaySides');
+  if (!el) return;
+  const evidenceBlock = (list) => (!list || !list.length ? '' : `
+    <div class="side-evidence">
+      <span class="side-label">证据</span>
+      ${list.map((e, i) => `<div class="side-ev-card">
+        <span class="side-ev-idx">${i + 1}</span>
+        <b>${esc(e.label)}</b>
+        <span class="side-ev-val">${esc(e.value)}</span>
+        <span class="side-ev-note">${esc(e.note || '')}</span>
+        <span class="side-ev-foot">${anchorChips(e.anchors, 1)}${dataChip(e.dataId)}</span>
+      </div>`).join('')}
+    </div>`);
+  const goalBlock = (g) => (!g ? '' : `
+    <div class="side-goal">
+      <span class="side-label">可量化目标</span>
+      <div class="side-goal-main"><b>${esc(g.label)}</b><span class="goal-num">${g.current}${esc(g.unit)} <i>→</i> ${g.goal}${esc(g.unit)}</span></div>
+      <p class="goal-arithmetic">${esc(g.arithmetic)}</p>
+      <p class="goal-how">${esc(g.how)}</p>
+      <div class="goal-anchors">${anchorChips(g.anchors, 2)}${dataChip(g.dataId)}</div>
+    </div>`);
+  const block = (s, label, kicker) => {
+    if (!s) return '';
+    const stats = `<div class="side-stats">
+      <span>胜率 <b>${s.stats.winRate === null ? '—' : `${s.stats.winRate}%`}</b></span>
+      <span>首死回合 <b>${s.stats.firstDeaths}</b></span>
+      <span>补枪 <b>${s.stats.tradeRate === null ? '—' : `${s.stats.tradeRate}%`}</b></span>
+      <span>首接触 <b>${s.stats.openWin === null ? '—' : `${s.stats.openWin}%`}</b></span>
+      <span>头线 <b>${s.stats.headRate === null ? '—' : `${s.stats.headRate}%`}</b></span>
+    </div>`;
+    const head = `<div class="side-head"><div><span class="section-kicker">${esc(kicker)}</span><h3>${esc(label)}</h3></div><b>${s.rounds} 回合 · ${s.wins} 胜</b></div>`;
+    if (s.status === 'thin') {
+      return `<article class="panel side-block">${head}${stats}<p class="side-note">样本只有 ${s.rounds} 回合，不下结论、也不设目标。</p></article>`;
+    }
+    if (!s.issue) {
+      return `<article class="panel side-block">${head}${stats}<p class="side-note">这条边没有单项指标明显掉队，不硬找问题。</p>${evidenceBlock(s.evidence)}</article>`;
+    }
+    return `<article class="panel side-block">
+      ${head}${stats}
+      <div class="side-issue-head"><span class="side-label">核心问题</span><h4>${esc(s.issue.title)}</h4></div>
+      ${tripleBlock(s.issue.fact, s.issue.inferred, s.issue.advice, { factProvisional: s.issue.provisional, inferredProvisional: s.issue.inferredProvisional })}
+      ${evidenceBlock(s.evidence)}
+      ${goalBlock(s.goal)}
+    </article>`;
+  };
+  el.innerHTML = `<div class="side-grid">${block(b.sides.attack, '进攻复盘', 'ATTACK REVIEW')}${block(b.sides.defense, '防守复盘', 'DEFENSE REVIEW')}</div>`;
+}
+
+// 基准线条：说清这一屏的对照到底凭什么给，并让用户换段位。
+function renderReplayRefBar(b) {
+  const el = $('#replayRefBar');
+  if (!el) return;
+  const refs = b.refs || {};
+  const lib = window.ValoReference;
+  const hasSelf = Boolean(refs.hasSelf);
+  const selfLabel = hasSelf ? refs.self.label : '';
+  const rankLabel = refs.rankLabel || '铂金';
+  const open = state.replay.refOpen;
+
+  const selfCount = hasSelf ? refs.self.n : 0;
+  const ranks = (lib && lib.RANKS) || [];
+  const rankBtns = ranks.map((rk) => `<button class="ref-pill${rk.key === refs.rank ? ' active' : ''}" data-ref-rank="${rk.key}">${esc(rk.label)}</button>`).join('');
+
+  el.innerHTML = `
+    <div class="ref-bar-row">
+      <span class="ref-kicker">对照</span>
+      <span class="ref-source ${hasSelf ? 'self' : 'band'}">${hasSelf
+        ? `自我历史 · ${esc(selfLabel)}（${selfCount} 局）`
+        : `段位参考 · ${esc(rankLabel)}`}</span>
+      ${hasSelf ? `<span class="ref-fallback">没有自我对照的指标，用 ${esc(rankLabel)} 参考带补齐</span>` : ''}
+      <span class="ref-pills">${rankBtns}</span>
+      <button class="ref-toggle" data-ref-toggle="1">${open ? '收起说明' : '这些参考值哪来的'}</button>
+    </div>
+    ${open ? `<div class="ref-explain">
+      <p><b>自我历史</b>：本机分析过的回放存下来的数值，同一张图、同一个英雄时优先只比这些；不足 3 局退回全部回放。只有你自己分析过的才会进档案，换机器或清缓存就没了。</p>
+      <p><b>段位参考带</b>：${esc(rankLabel)} 那一段的常见区间。K/D、爆头率、ADR 三项取自公开战绩统计；其余是按分段常见水平估的区间，<b>不是官方数，也不是统计出来的精确均值</b>，只看方向，别拿它当排名凭据。</p>
+      <p><b>颜色</b>：绿＝占优，黄＝在区间里，红＝明显短板。箭头朝上表示越高越好，朝下表示越低越好——预瞄偏差、拉枪过冲、补枪延迟、补枪距离、首死、强开都是越低越好。</p>
+    </div>` : ''}`;
+}
+
+function renderReplayMetricTabs(b) {
+  const el = $('#replayMetricTabs');
+  if (!el) return;
+  const groups = (b.refs && b.refs.groups) || [];
+  if (!groups.length) { el.innerHTML = ''; return; }
+  const active = state.replay.group || 'all';
+  const all = b.metrics || [];
+  const totalPoor = all.filter((m) => m.ref && m.ref.level === 'poor').length;
+  const mk = (key, label, hint, total, poor) => {
+    const badge = poor > 0 ? `<em class="tab-poor">${poor}</em>` : '';
+    return `<button class="metric-tab${key === active ? ' active' : ''}" data-metric-group="${key}" title="${esc(hint)}">
+      ${esc(label)}<span class="tab-count">${total}</span>${badge}</button>`;
+  };
+  el.innerHTML = [mk('all', '全部', '不分组', all.length, totalPoor)]
+    .concat(groups.map((g) => mk(g.key, g.label, g.hint, g.total, g.poor)))
+    .join('');
+}
+
+function renderReplayCharts(b, v) {
+  const charts = window.ValoCharts;
+  const radarEl = $('#replayRadar');
+  const scatterEl = $('#replayScatter');
+  if (radarEl) {
+    if (!charts || !charts.radarSvg) radarEl.innerHTML = '<p class="chart-empty">图表模块未加载。</p>';
+    else {
+      const parts = ((b.score && b.score.parts) || []).map((p) => ({
+        key: p.key, label: p.label, score: p.score, weight: p.weight,
+      }));
+      radarEl.innerHTML = parts.length
+        ? charts.radarSvg(parts, { coverage: b.score.coverage })
+        : '<p class="chart-empty">这一局没有任何维度算得出来，先确认回放解出了视角和事件。</p>';
+    }
+  }
+  if (scatterEl) {
+    const entries = (v && v.aim && v.aim.entries) || [];
+    const usable = entries.filter((e) => Number.isFinite(Number(e.errYaw)) && Number.isFinite(Number(e.errPitch)));
+    if (!charts || !charts.scatterSvg) scatterEl.innerHTML = '<p class="chart-empty">图表模块未加载。</p>';
+    else {
+      scatterEl.innerHTML = usable.length
+        ? charts.scatterSvg(entries, { band: (window.ValoBrief && window.ValoBrief.CAL.headBandDeg) || 4 })
+        : '<p class="chart-empty">没有解出「开火瞬间准星指向」，散点图画不了。位置帧在、视角缺的时候就是这个结果。</p>';
+    }
+  }
+}
+
+function renderReplayMetrics(b) {
+  const el = $('#replayMetrics');
+  if (!el) return;
+  const flag = $('#replayMetricFlag');
+  if (flag) flag.textContent = `${(b.metrics || []).length} 项 · 覆盖 ${b.score.coverage}%`;
+
+  renderReplayRefBar(b);
+  renderReplayMetricTabs(b);
+
+  const groups = (b.refs && b.refs.groups) || [];
+  const active = state.replay.group || 'all';
+  const activeGroup = groups.find((g) => g.key === active);
+  const visible = (b.metrics || []).filter((m) => !activeGroup || activeGroup.ids.includes(m.id));
+
+  if (!visible.length) {
+    el.innerHTML = '<p class="metric-empty">这一类这局没有算得出来的指标。</p>';
+    return;
+  }
+
+  const dirText = { up: '越高越好', down: '越低越好', abs: '偏差越小越好', range: '落在区间即可' };
+  el.innerHTML = visible.map((m) => {
+    const ref = m.ref || null;
+    const dir = ref ? ref.direction : 'up';
+    const level = ref ? ref.level : 'none';
+    const arrow = dir === 'down' ? '↓' : (dir === 'abs' ? '±' : (dir === 'range' ? '≈' : '↑'));
+    const kindTag = ref && ref.kind === 'band'
+      ? `<em class="ref-basis ${ref.band && ref.band.basis === 'public' ? 'pub' : 'est'}" title="${esc((window.ValoReference && window.ValoReference.basisNote(ref.band)) || '')}">${ref.band && ref.band.basis === 'public' ? '公开' : '估计'}</em>`
+      : (ref && ref.kind === 'self' ? '<em class="ref-basis self">自己</em>' : '');
+    const refCell = ref && ref.kind !== 'none'
+      ? `<span class="metric-ref-main lvl-${level}">${esc(ref.text)}</span>${ref.note ? `<span class="metric-ref-note">${esc(ref.note)}</span>` : ''}${m.baseline !== null && m.baseline !== undefined ? `<span class="metric-ref-sub">战绩 ${m.baseline}${esc(m.unit || '')}</span>` : ''}`
+      : `<span class="metric-base muted">无对照</span>${m.baseline !== null && m.baseline !== undefined ? `<span class="metric-ref-sub">战绩 ${m.baseline}${esc(m.unit || '')}</span>` : ''}`;
+
+    const a = m.attribution;
+    const attr = !a ? '' : `
+      <div class="metric-attr${a.dropped ? ' dropped' : ''}">
+        <div class="attr-head">归因 · ${esc(a.title)} ${provBadge(a.provisional, '待核对')}
+          <span class="attr-anchors">${anchorChips(a.anchors, 2)}</span></div>
+        ${a.dropped ? '<p class="attr-con">已按你的核对结果撤下这条归因。</p>' : `
+          <div class="attr-rows">${(a.rows || []).map((r) => `<span class="attr-row"><i>${esc(r.label)}</i><b>${esc(r.value)}</b><em>${esc(r.note || '')}</em></span>`).join('')}</div>
+          <p class="attr-con">${esc(a.conclusion)}</p>`}
+      </div>`;
+
+    return `<div class="metric-row lvl-${level}${m.provisional ? ' prov' : ''}${m.dropped ? ' dropped' : ''}" id="metric-${esc(m.id)}" data-metric="${esc(m.id)}">
+      <div class="metric-id">${esc(m.id)}</div>
+      <div class="metric-name"><b>${esc(m.label)} <em class="dir-arrow" title="${esc(dirText[dir] || '')}">${arrow}</em></b><span class="metric-value">${m.value}${esc(m.unit || '')}</span>${provBadge(m.provisional)}</div>
+      <div class="metric-base-cell">${refCell}${kindTag}</div>
+      <div class="metric-text">
+        <p class="metric-plain">${esc(m.plain)}${m.note ? `<em class="metric-note">${esc(m.note)}</em>` : ''}</p>
+        ${m.cause ? `<p class="metric-cause">原因：${esc(m.cause)}</p>` : ''}
+        ${attr}
+      </div>
+      <div class="metric-anchors">${anchorChips(m.anchors, 3) || '<span class="metric-none">—</span>'}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderReplayClutches(b) {
+  const el = $('#replayClutches');
+  if (!el) return;
+  const list = b.clutches || [];
+  if (!list.length) { el.innerHTML = ''; return; }
+  el.innerHTML = list.map((c) => `
+    <article class="panel clutch-card tone-${esc(c.verdict.tone)}">
+      <div class="clutch-head"><span class="section-kicker">残局 · 第 ${c.round} 回合</span><span class="clutch-verdict">${esc(c.verdict.label)}</span></div>
+      <div class="clutch-facts"><b>1v${c.enemies}</b><span>剩 ${c.timeLeftSec === null ? '—' : c.timeLeftSec}s</span><span>${c.planted ? '包已下' : '包未下'}</span><span>${c.win ? '拿下' : '丢掉'}</span>${c.survived ? '<span>存活</span>' : ''}</div>
+      <p class="clutch-line"><i>关键决策</i>${esc(c.decision)}</p>
+      <p class="clutch-line"><i>敌方位置</i>${c.enemyDropped
+        ? '<span class="pending">已按核对结果撤下</span>'
+        : (c.enemySeen.length
+          ? `${provBadge(c.enemyProvisional)}${c.enemySeen.slice(0, 3).map((e) => `${esc(e.name)}${e.distM === null ? '' : ` · ${e.distM}m`}`).join('、')}`
+          : `<span class="pending">待核对</span>`)}</p>
+      <div class="clutch-rows">
+        <div class="clutch-col right"><b>做对</b><ul>${c.right.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>
+        <div class="clutch-col wrong"><b>做错</b><ul>${c.wrong.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>
+      </div>
+      <div class="clutch-foot">${anchorChips(c.anchors, 2)}</div>
+    </article>`).join('');
+}
+
+function renderReplayRounds(b) {
+  const el = $('#replayRounds');
+  if (!el) return;
+  const flag = $('#replayRoundFlag');
+  const focus = state.replay.focusRound;
+  if (flag) flag.textContent = `${(b.rounds || []).length} 回合`;
+  if (!b.rounds || !b.rounds.length) {
+    el.innerHTML = '<p class="replay-empty-inline">这份回放没有回合数据。</p>';
+    return;
+  }
+  el.innerHTML = b.rounds.map((r) => {
+    const side = r.side === 'attack' ? '进攻' : (r.side === 'defense' ? '防守' : '—');
+    const chips = (r.chips || r.tags || []).map((t) => `<span class="round-chip${/^补枪/.test(t) ? ' trade' : ''}${t === '首死' || t === '阵亡' ? ' bad' : ''}${t === '已架好' ? ' good' : ''}">${esc(t)}</span>`).join('');
+    // 没有标记也要占住这一格，否则 5 列变 4 列，整行会错位。
+    const badge = r.flag === 'highlight' ? '<span class="round-flag hl">高光</span>'
+      : (r.flag === 'fatal' ? '<span class="round-flag ft">致命</span>' : '<span class="round-slot"></span>');
+    return `<button type="button" class="replay-round-row ${r.win ? 'win' : 'loss'}${r.flag ? ` flag-${r.flag}` : ''}${focus === r.round ? ' focused' : ''}" data-round="${r.round}">
+      <b>#${r.round}</b><span>${esc(side)}</span>${badge}<div class="replay-round-main"><div class="replay-round-tags">${chips || '<span>无事件</span>'}</div><p class="round-line">${esc(r.line || '')}</p></div><b>${r.win ? '胜' : '负'}</b></button>`;
+  }).join('');
+}
+
+function replayShotList(b) {
+  const entries = (state.replay.view && state.replay.view.aim && state.replay.view.aim.entries) || [];
+  const mode = state.replay.shotMode || 'focus';
+  const flagged = new Set((b.rounds || []).filter((r) => r.flag).map((r) => r.round));
+  if (mode === 'all') return { list: entries, label: '全部' };
+  if (String(mode).indexOf('round:') === 0) {
+    const rn = Number(String(mode).split(':')[1]);
+    return { list: entries.filter((e) => e.round !== null && e.round === rn - 1), label: `第 ${rn} 回合` };
+  }
+  return { list: entries.filter((e) => e.round !== null && flagged.has(e.round + 1)), label: '高光 / 致命回合' };
+}
+
+function renderReplayShots(b) {
   const el = $('#replayShots');
-  const flag = $('#replayShotCount');
   if (!el) return;
-  const entries = (view.aim && view.aim.entries) || [];
-  if (flag) flag.textContent = `${entries.length} 枪`;
+  const entries = (state.replay.view && state.replay.view.aim && state.replay.view.aim.entries) || [];
+  const { list, label } = replayShotList(b);
+  const flag = $('#replayShotCount');
+  if (flag) flag.textContent = `${list.length}/${entries.length} 枪 · ${label}`;
+
+  const tabs = $('#replayShotTabs');
+  if (tabs) {
+    const mode = state.replay.shotMode || 'focus';
+    const focus = state.replay.focusRound;
+    const items = [
+      `<button type="button" class="shot-tab${mode === 'focus' ? ' active' : ''}" data-shot-mode="focus">高光/致命</button>`,
+      `<button type="button" class="shot-tab${mode === 'all' ? ' active' : ''}" data-shot-mode="all">全部 ${entries.length}</button>`,
+    ];
+    if (focus) items.push(`<button type="button" class="shot-tab${String(mode) === `round:${focus}` ? ' active' : ''}" data-shot-mode="round:${focus}">第 ${focus} 回合</button>`);
+    tabs.innerHTML = items.join('');
+  }
+
   if (!entries.length) {
     el.innerHTML = '<p class="replay-empty-inline">没有可展示的开火记录。</p>';
     return;
   }
-  let html = '<div class="replay-shot-row head"><span>时间</span><span>距离</span><span>水平偏差</span><span>垂直偏差</span><span>拉枪</span><span>结果</span></div>';
-  for (const s of entries) {
+  if (!list.length) {
+    el.innerHTML = '<p class="replay-empty-inline">这个范围没有开火记录，换「全部」看。</p>';
+    return;
+  }
+  let html = '<div class="replay-shot-row head"><span>回合</span><span>时间</span><span>距离</span><span>水平</span><span>垂直</span><span>拉枪</span><span>结果</span></div>';
+  for (const s of list) {
     const sec = Number(s.t) / 1000;
     const time = Number.isFinite(sec) ? `${sec.toFixed(1)}s` : '—';
     const res = s.headshot ? '<b class="hs">爆头</b>' : (s.hit ? '<b class="hit">命中</b>' : '<b class="miss">空枪</b>');
-    html += `<div class="replay-shot-row"><span>${time}</span><span>${esc(s.range || '—')} ${s.distance === null ? '' : `(${s.distance}m)`}</span><span>${s.errYaw === null ? '—' : `${s.errYaw > 0 ? '+' : ''}${s.errYaw}°`}</span><span>${s.errPitch === null ? '—' : `${s.errPitch > 0 ? '+' : ''}${s.errPitch}°`}${s.headBand ? ' ◎' : ''}</span><span>${s.flickDeg === null ? '—' : `${s.flickDeg}°`}${s.overshot === true ? ' 过冲' : ''}</span><span>${res}</span></div>`;
+    const rn = s.round === null || s.round === undefined ? '—' : `#${s.round + 1}`;
+    html += `<div class="replay-shot-row" data-round="${s.round === null || s.round === undefined ? '' : s.round + 1}" data-t="${s.t}"><span>${rn}</span><span>${time}</span><span>${esc(s.range || '—')}${s.distance === null || s.distance === undefined ? '' : ` (${s.distance}m)`}</span><span>${s.errYaw === null || s.errYaw === undefined ? '—' : `${s.errYaw > 0 ? '+' : ''}${s.errYaw}°`}</span><span>${s.errPitch === null || s.errPitch === undefined ? '—' : `${s.errPitch > 0 ? '+' : ''}${s.errPitch}°`}${s.headBand ? ' ◎' : ''}</span><span>${s.flickDeg === null || s.flickDeg === undefined ? '—' : `${s.flickDeg}°`}${s.overshot === true ? ' 过冲' : ''}</span><span>${res}</span></div>`;
   }
   el.innerHTML = html;
-}
-
-function renderReplayRounds(view) {
-  const el = $('#replayRounds');
-  if (!el) return;
-  const rows = view.rounds || [];
-  if (!rows.length) { el.innerHTML = '<p class="replay-empty-inline">这份回放没有回合数据。</p>'; return; }
-  el.innerHTML = rows.map((r) => {
-    const side = r.side === 'attack' ? '进攻' : (r.side === 'defense' ? '防守' : '—');
-    const tags = (r.tags || []).map((t) => `<span>${esc(t)}</span>`).join('');
-    return `<div class="replay-round-row ${r.win ? 'win' : 'loss'}"><b>#${r.round}</b><span>${esc(side)}</span><div class="replay-round-tags">${tags || '<span>无事件</span>'}</div><b>${r.win ? '胜' : '负'}</b></div>`;
-  }).join('');
-}
-
-function renderReplayTargets(view) {
-  const el = $('#replayTargets');
-  if (!el) return;
-  const list = view.targets || [];
-  if (!list.length) { el.innerHTML = '<p class="replay-empty-inline">本场数据样本有限，暂不生成下一场目标。</p>'; return; }
-  el.innerHTML = list.map((t) => {
-    const dir = t.direction === 'down' ? '↓' : '↑';
-    return `<div class="deep-target-row"><div class="deep-target-main"><strong>${esc(t.label)}</strong><span>${esc(t.why)}</span></div><div class="deep-target-now">当前 <b>${t.current === null ? '—' : `${t.current}${t.unit || ''}`}</b></div><div class="deep-target-now">目标 <b>${t.goal === null ? '—' : `${t.goal}${t.unit || ''}`}</b></div><div class="deep-target-status">${dir}</div></div>`;
-  }).join('');
 }
 
 function renderReplayNote(view) {
   const el = $('#replayNote');
   if (!el) return;
-  const src = view.meta?.source === 'demo' ? '演示数据（合成）' : '真实回放';
-  el.innerHTML = `口径：所有分类都是<b>启发式推断</b>，不是 Riot 官方标注。准星/头线/拉枪依赖回放里的视角（yaw/pitch）样本，解不出就留空；<b>结果不等于决策质量</b>——残局判定只看当时的牌面（人数、时间、包状态），不因翻盘倒推。<b>${src}</b> 仅在本机分析，回放文件不上传。`;
+  const src = view.meta && view.meta.source === 'demo' ? '演示数据（合成）' : '真实回放';
+  el.innerHTML = `<b>${esc(src)}</b> · 只在本机分析，回放文件不上传。解析不出的指标直接留空；拿不准的条目在上面的待核对里，核对前不当定论。`;
 }
 
-function coachConfidenceLabel(confidence) {
-  if (confidence === 'data') return { text: '回放真值', cls: 'ok' };
-  if (confidence === 'inferred') return { text: '真值 + 战术经验', cls: 'warn' };
-  return { text: '信息不足 · 不下结论', cls: 'muted' };
+function renderReplayPending(b) {
+  const el = $('#replayPending');
+  if (!el) return;
+  const flag = $('#replayPendingFlag');
+  const list = b.pending || [];
+  const open = list.filter((p) => p.status === 'pending').length;
+  if (flag) flag.textContent = `${list.length} 项 · ${open} 项未核`;
+  if (!list.length) { el.innerHTML = '<p class="replay-empty-inline">这份回放没有需要人工核对的部分。</p>'; return; }
+  el.innerHTML = list.map((p) => {
+    const statusCls = p.status === 'confirmed' ? 'ok' : (p.status === 'rejected' ? 'no' : 'wait');
+    const statusText = p.status === 'confirmed' ? '已核对' : (p.status === 'rejected' ? '无法核对' : '未核对');
+    const affects = (p.affects || []).length
+      ? `<span class="pending-affects">影响：${p.affects.map((a) => `${esc(a.label)}（${esc(a.dataId)}）`).join('、')}</span>`
+      : '<span class="pending-affects">只影响历史对照</span>';
+    return `<div class="pending-item ${statusCls}" data-pending-id="${esc(p.id)}">
+      <div class="pending-top"><b>${esc(p.title)}</b><span class="pending-status ${statusCls}">${statusText}</span></div>
+      <p class="pending-ask">${esc(p.ask)}</p>
+      <p class="pending-how"><i>怎么核</i>${esc(p.how)}</p>
+      ${affects}
+      <div class="pending-actions">
+        <button type="button" class="pending-btn ok${p.status === 'confirmed' ? ' active' : ''}" data-check-id="${esc(p.id)}" data-check-state="confirmed">标记已核对</button>
+        <button type="button" class="pending-btn no${p.status === 'rejected' ? ' active' : ''}" data-check-id="${esc(p.id)}" data-check-state="rejected">无法核对</button>
+        ${p.status === 'pending' ? '' : `<button type="button" class="pending-btn reset" data-check-id="${esc(p.id)}" data-check-state="pending">撤销</button>`}
+      </div>
+    </div>`;
+  }).join('');
 }
 
-function coachNoteHtml(note, index, isFocus) {
-  const conf = coachConfidenceLabel(note.confidence);
-  const evidence = (note.evidence || []).map((e) =>
-    `<span class="coach-ev"><i>${esc(e.label)}</i><b>${esc(e.value)}</b></span>`).join('');
-  return `<details class="coach-item${isFocus ? ' focus' : ''}"${isFocus ? ' open' : ''}>
-    <summary>
-      <span class="coach-stage">${esc(note.stage)}</span>
-      <span class="coach-claim">${esc(note.claim)}</span>
-      <span class="coach-conf ${conf.cls}">${conf.text}</span>
-      <span class="coach-chevron"></span>
-    </summary>
-    <div class="coach-detail">
-      <p><b>为什么</b>${esc(note.why)}</p>
-      <p><b>下次这样做</b>${esc(note.drill)}</p>
-      <div class="coach-evidence"><span class="coach-ev-title">这条判断依据的数据</span>${evidence || '<span class="coach-ev">证据不足</span>'}</div>
-    </div>
-  </details>`;
+// 跳转后的定位提示：告诉用户现在停在哪一回合、哪一秒，以及能不能一键退回。
+function renderJumpNote() {
+  const el = $('#replayJumpNote');
+  if (!el) return;
+  const r = state.replay || {};
+  const round = r.focusRound;
+  if (!round) { el.hidden = true; el.innerHTML = ''; return; }
+  const t = r.focusT;
+  const at = Number.isFinite(t) ? mmss(Math.max(0, (t - (r.focusStartMs || t)) / 1000)) : null;
+  el.hidden = false;
+  el.innerHTML = `<span class="jump-dot"></span>已定位 第 ${round} 回合${at ? ` · 回合内 ${at}` : ''}<span class="jump-hint">逐枪已筛到该回合${Number.isFinite(t) ? '，并对准这一枪' : ''}</span><button type="button" class="jump-clear" data-jump-clear="1">取消定位</button>`;
 }
 
-function renderReplayCoach(view) {
-  const wrap = $('#replayCoach');
-  if (!wrap) return;
+function renderReplayHero(view) {
+  const box = $('#replayHeroCard');
   const lib = window.ValoCoach;
-  if (!lib || typeof lib.coachNotes !== 'function') { wrap.hidden = true; return; }
-  let coach;
-  try { coach = lib.coachNotes(view); } catch (err) { wrap.hidden = true; return; }
-  wrap.hidden = false;
-  const counter = $('#replayCoachCount');
-  if (counter) {
-    const c = coach.coverage || {};
-    counter.textContent = `${c.total || 0} 条判断 · ${c.confirmed || 0} 条真值`;
+  if (!box) return;
+  if (!lib || typeof lib.heroNote !== 'function') { box.innerHTML = ''; box.hidden = true; return; }
+  let out = null;
+  try { out = lib.heroNote(view); } catch (_) { out = null; }
+  renderReplayHeroCard(out && out.hero);
+}
+
+// 本场英雄卡：头像 + 定位 + 核心打法 + 最该记住的一条 + 攻防职责。
+// 技能/术语的解释只在知识库里供教练层判断使用，界面不铺开当说明书。
+function renderReplayHeroCard(hero) {
+  const box = $('#replayHeroCard');
+  if (!box) return;
+  if (!hero) { box.innerHTML = ''; box.hidden = true; return; }
+  box.hidden = false;
+  const duty = hero.roleDuty || {};
+  const portrait = hero.uuid ? `../assets/agents/${esc(hero.uuid)}.png` : '';
+  const avatar = portrait
+    ? `<div class="hero-avatar"><img src="${portrait}" alt="${esc(hero.name || '英雄')}" loading="lazy"/></div>`
+    : `<div class="hero-avatar placeholder">${esc((hero.name || '?').slice(0, 1))}</div>`;
+  box.innerHTML = `
+    <div class="hero-card">
+      <div class="hero-card-top">
+        ${avatar}
+        <div class="hero-identity">
+          <span class="section-kicker">本场英雄 · ${esc(hero.role || '')}</span>
+          <h4>${esc(hero.name || '')}</h4>
+          <p>${esc(hero.core || '')}</p>
+        </div>
+      </div>
+      <div class="hero-focus"><b>最该记住的一条</b>${esc(hero.focus || '')}</div>
+      <div class="hero-duty"><b>进攻</b>${esc(duty.attack || '')}</div>
+      <div class="hero-duty"><b>防守</b>${esc(duty.defend || '')}</div>
+    </div>`;
+}
+
+function setReplayFocus(round, t) {
+  const r = state.replay;
+  if (!r || !r.brief) return;
+  const same = r.focusRound === round;
+  r.focusRound = same ? null : round;
+  r.focusT = same ? null : t;
+  const rec = ((r.brief.rounds || []).find((x) => x.round === round)) || null;
+  const startAnchor = rec && (rec.anchors || [])[0];
+  r.focusStartMs = startAnchor && Number.isFinite(startAnchor.t) ? startAnchor.t : null;
+  r.shotMode = r.focusRound ? `round:${r.focusRound}` : 'focus';
+  renderReplayRounds(r.brief);
+  renderReplayShots(r.brief);
+  renderJumpNote();
+  const fold = $('#replayShotFold');
+  if (fold && r.focusRound) fold.open = true;
+  if (r.focusRound) {
+    const row = $(`#replayRounds .replay-round-row[data-round="${r.focusRound}"]`);
+    if (row) row.scrollIntoView({ block: 'center' });
+    if (t !== null && t !== undefined && Number.isFinite(t)) {
+      const shot = $(`#replayShots .replay-shot-row[data-round="${r.focusRound}"][data-t="${t}"]`);
+      if (shot) {
+        shot.classList.add('flash');
+        setTimeout(() => shot.classList.remove('flash'), 1600);
+      }
+    }
   }
-  const focusEl = $('#replayCoachFocus');
-  if (focusEl) {
-    focusEl.innerHTML = coach.focus
-      ? `<div class="coach-focus-label">本场最该改的一件事</div><div class="coach-focus-text">${esc(coach.focus.claim)}</div>`
-      : '';
-    focusEl.hidden = !coach.focus;
-  }
-  const list = $('#replayCoachList');
-  if (list) {
-    list.innerHTML = (coach.notes || []).map((n, i) => coachNoteHtml(n, i, coach.focus && n.id === coach.focus.id)).join('');
-  }
-  const note = $('#replayCoachDisclaimer');
-  if (note) note.textContent = coach.disclaimer || '';
+}
+
+function focusMetric(id) {
+  const row = document.getElementById(`metric-${id}`);
+  if (!row) return;
+  row.classList.add('flash');
+  row.scrollIntoView({ block: 'center' });
+  setTimeout(() => row.classList.remove('flash'), 1500);
 }
 
 function renderReplay() {
@@ -2489,10 +2919,20 @@ function renderReplay() {
   const meta = $('#replayMeta');
   if (r.loading && meta) { meta.textContent = '正在解析回放…'; return; }
   renderReplayNotice();
+  if (r.env) renderReplayRecent();
+  renderReplayIdentity(r);
+  renderSelfPicker(r);
+  renderReplayVitals(r);
+  renderReplayHeat(r);
   if (!r.view) {
-    if ($('#replayEmpty')) $('#replayEmpty').hidden = false;
+    // 已经解出十人、只差「哪个是我」时，别再摆「请选择 .vrf」的空态引导，
+    // 那会让人以为文件没读进来。这时候该看的是选人面板和体检卡。
+    const picking = Boolean(r.needSelf && (r.slots || []).length);
+    if ($('#replayEmpty')) $('#replayEmpty').hidden = picking;
     if ($('#replayResult')) $('#replayResult').hidden = true;
-    if (meta) meta.textContent = '尚未载入回放';
+    if (meta) meta.textContent = picking ? '已解开回放，等你确认视角' : '尚未载入回放';
+    // 首次进页自动扫一次回放目录：把「上次那场」和 Demos 路径直接摆出来，省得手动翻盘符。
+    if (!r.envLoaded && !r.loading) { r.envLoaded = true; refreshReplayEnv(); }
     return;
   }
   if ($('#replayEmpty')) $('#replayEmpty').hidden = true;
@@ -2504,19 +2944,68 @@ function renderReplay() {
     if (v.meta && v.meta.map) bits.unshift(v.meta.map);
     meta.textContent = bits.join(' · ');
   }
-  renderReplayCoach(v);
-  renderReplayKpis(v);
-  renderReplayAim(v);
-  renderReplayPreAim(v);
-  renderReplayContact(v);
-  renderReplayClutch(v);
-  renderReplayEcon(v);
-  renderReplayPos(v);
-  renderReplayShots(v);
-  renderReplayRounds(v);
-  renderReplayTargets(v);
+
+  const lib = window.ValoBrief;
+  if (!lib || typeof lib.buildBrief !== 'function') {
+    if ($('#briefHeadline')) $('#briefHeadline').textContent = '简报模块未加载。';
+    return;
+  }
+  let brief = null;
+  try {
+    brief = lib.buildBrief(v, {
+      baseline: replayBaselineInfo(),
+      previous: r.previous || null,
+      // 待核对的手动标记：confirmed / rejected，影响结论能不能当定论。
+      checks: r.checks || {},
+      // 基准线：自我历史档案优先，其次段位参考带。
+      selfBase: replayArchiveBaseline(),
+      rank: replayRankKey(),
+    });
+  } catch (err) {
+    console.error('buildBrief failed', err);
+    brief = null;
+  }
+  if (!brief) {
+    if ($('#briefHeadline')) $('#briefHeadline').textContent = '简报生成失败，请看下方指标表。';
+    return;
+  }
+  r.brief = brief;
+  renderReplayBrief(brief);
+  renderReplaySides(brief);
+  renderReplayHero(v);
+  renderReplayCharts(brief, v);
+  renderReplayMetrics(brief);
+  renderReplayClutches(brief);
+  renderReplayRounds(brief);
+  renderReplayShots(brief);
+  renderReplayPending(brief);
   renderReplayNote(v);
+  renderJumpNote();
   hydrateIcons($('#page-replay') || document);
+  if (!r.savedScore && brief.score.value !== null) {
+    writePrevReplayScore(brief.score.value, brief.score.parts);
+    r.savedScore = true;
+  }
+  // 入档：这次的结果成为下一次的「自我对照」。只存数值，不存文案。
+  const id = replayArchiveId(v);
+  if (id && id !== r.archiveId) {
+    const metrics = {};
+    for (const m of brief.metrics || []) {
+      if (m && m.id && typeof m.value === 'number' && Number.isFinite(m.value)) metrics[m.id] = m.value;
+    }
+    const meta = v.meta || {};
+    writeReplayArchive({
+      id,
+      at: new Date().toISOString(),
+      map: meta.map || '',
+      agent: meta.agent || '',
+      source: meta.source || 'replay',
+      score: brief.score.value,
+      metrics,
+    });
+    r.archiveId = id;
+    r.archive = readReplayArchive();
+  }
 }
 
 async function loadDemoReplay() {
@@ -2526,7 +3015,11 @@ async function loadDemoReplay() {
   try {
     const res = await api.replayDemo();
     if (!res || !res.ok) throw new Error(res?.error || '演示回放载入失败');
-    state.replay = { view: res.analysis, raw: res.raw, info: null, demo: true, fileName: '', loading: false };
+    state.replay = {
+      view: res.analysis, raw: res.raw, info: null, demo: true, fileName: '', loading: false,
+      // 「较上一局」只跟真正分析过的上一份回放比，读一次就固化，重绘不会漂。
+      previous: readPrevReplayScore(), focusRound: null, focusT: null, focusStartMs: null, shotMode: 'focus', savedScore: false, brief: null, checks: {}, scoreOpen: false,
+    };
     toast('演示回放已载入，下面全是合成数据。');
   } catch (error) {
     state.replay.loading = false;
@@ -2535,20 +3028,237 @@ async function loadDemoReplay() {
   renderReplay();
 }
 
-async function importReplay() {
-  if (!api.replayParse) { toast('当前版本不支持录像分析。', 'error'); return; }
+// 解析失败时把「能打开但解不出数据」和「文件真的坏了」分开说，别让用户反复换文件试。
+function showReplayDiagnostic(error, hint) {
+  const box = $('#replayDiagnostic');
+  if (!box) {
+    toast(String(error || '回放解析失败'), 'error');
+    return;
+  }
+  $('#replayDiagTitle').textContent = String(error || '回放解析失败');
+  $('#replayDiagHint').textContent = String(hint || '');
+  $('#replayDiagHint').hidden = !hint;
+  box.hidden = false;
+}
+
+// 回放体检：这份文件到底读出了什么，摆出来给人看。
+// 枪法类指标依赖开火/击杀事件，那层还没解出来——页面必须先给出真实内容，
+// 否则用户只会看到一个空白页面，以为程序坏了。
+function renderReplayVitals(r) {
+  const box = $('#replayVitals');
+  if (!box) return;
+  const v = r.vitals;
+  if (!v) { box.hidden = true; return; }
+  box.hidden = false;
+  const flag = $('#replayVitalsFlag');
+  if (flag) {
+    const ok = v.moves > 0;
+    flag.textContent = ok ? '位置与视角已解出' : '未解出位置';
+    flag.dataset.mode = ok ? 'ok' : 'bad';
+  }
+  const meta = $('#replayVitalsMeta');
+  if (meta) {
+    const mm = Math.floor((Number(v.lengthMs) || 0) / 60000);
+    const ss = Math.round(((Number(v.lengthMs) || 0) % 60000) / 1000);
+    const bits = [];
+    if (v.version) bits.push(`<span><b>版本</b> ${esc(v.version)}</span>`);
+    if (v.mapId) bits.push(`<span><b>地图</b> ${esc(v.mapId)}</span>`);
+    if (v.lengthMs) bits.push(`<span><b>时长</b> ${mm}:${String(ss).padStart(2, '0')}</span>`);
+    if (v.timestamp) bits.push(`<span><b>录制于</b> ${esc(String(v.timestamp).replace('T', ' ').slice(0, 19))}</span>`);
+    bits.push(`<span><b>位置帧</b> ${Number(v.moves || 0).toLocaleString()}</span>`);
+    bits.push(`<span><b>带视角</b> ${Number(v.withView || 0).toLocaleString()}</span>`);
+    meta.innerHTML = bits.join('');
+  }
+  const slotsBox = $('#replayVitalsSlots');
+  if (slotsBox) {
+    const me = r.identity && r.identity.ok ? Number(r.identity.slot) : (r.view?.meta ? null : null);
+    slotsBox.innerHTML = (r.slots || []).map((s) => `
+      <span class="replay-vitals-slot${me !== null && Number(s.slot) === me ? ' me' : ''}">
+        <i>${esc(s.team || '')}</i><b>${esc(s.agent || '未知英雄')}</b>
+      </span>`).join('');
+  }
+  const note = $('#replayVitalsNote');
+  if (note) {
+    const noShots = !v.shots;
+    const noRounds = !v.rounds;
+    if (noShots && noRounds) {
+      note.textContent = '这份回放只解出了位置与视角：开火、击杀、回合这几层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。';
+    } else {
+      note.textContent = '位置与视角已解出，其余数据按实际解出的部分显示。';
+    }
+  }
+}
+
+// 站位热力图：只用位置采样，不依赖开火数据
+function renderReplayHeat(r) {
+  const box = $('#replayHeat');
+  const host = $('#replayHeatCanvas');
+  if (!box || !host) return;
+  const cells = (r.view && r.view.position && r.view.position.cells) || [];
+  const b = r.vitals && r.vitals.bounds;
+  if (!cells.length || !b) { box.hidden = true; return; }
+  box.hidden = false;
+  const maxCount = Math.max(1, ...cells.map((c) => c.count));
+  // 铺底图要三样东西齐：小地图素材、地图元数据、这张图的坐标标定。
+  // 标定（朝向/缩放/平移）来自 assets/world-calib.json，是用官方 callouts 对着
+  // 小地图 alpha 拟合出来的；缺标定就不铺底图，改画无底图的点阵，绝不现猜坐标。
+  const meta = r.vitals.mapName || r.vitals.mapUuid ? mapMetaFor(r.vitals.mapName, r.vitals.mapUuid) : null;
+  const A = window.ValoAnalytics;
+  const calib = r.vitals.worldCalib || null;
+  const useMap = Boolean(meta && calib && A && typeof A.worldPoint === 'function');
+  const spanX = Math.max(1, b.maxX - b.minX);
+  const spanY = Math.max(1, b.maxY - b.minY);
+  const placed = [];
+  for (const c of cells) {
+    let px = null;
+    let py = null;
+    if (useMap) {
+      // 标定已经把「世界坐标 → 小地图像素」的朝向转进去了，底图不能再转一次
+      const pt = A.worldPoint(c.x, c.y, meta, calib);
+      if (!pt) continue;
+      px = pt.x * 100;
+      py = pt.y * 100;
+    } else {
+      px = ((c.x - b.minX) / spanX) * 100;
+      py = 100 - ((c.y - b.minY) / spanY) * 100;
+    }
+    const r2 = useMap ? 1.1 + 2.6 * Math.sqrt(c.count / maxCount) : 0.7 + 1.7 * Math.sqrt(c.count / maxCount);
+    const op = 0.18 + 0.55 * (c.count / maxCount);
+    placed.push(`<circle cx="${px.toFixed(2)}" cy="${py.toFixed(2)}" r="${r2.toFixed(2)}" fill="var(--cyan)" opacity="${op.toFixed(2)}"></circle>`);
+  }
+  const base = useMap ? minimapAsset(r.vitals.mapName, r.vitals.mapUuid) : null;
+  const baseImg = base
+    ? `<img class="replay-heat-base" src="${esc(base)}" alt="${esc(r.vitals.mapName || '')}" />`
+    : '';
+  const note = useMap
+    ? `${esc(r.vitals.mapName || '地图')} · ${Number((r.view.position && r.view.position.samples) || 0).toLocaleString()} 个位置采样 · ${placed.length} 个停留区`
+    : `未找到这张图的小地图标定 · ${Number((r.view.position && r.view.position.samples) || 0).toLocaleString()} 个位置采样 · ${placed.length} 个停留区`;
+  host.innerHTML = `${baseImg}<svg viewBox="0 0 100 100" preserveAspectRatio="none" class="replay-heat-svg${useMap ? ' on-map' : ''}">${placed.join('')}</svg>
+    <span class="replay-heat-legend">${note}</span>`;
+}
+
+// 「哪个视角是我」：回放是服务器侧录像，十人一视同仁，身份得靠战绩反推；
+// 反推不出来就让用户点一下。手动选完仍是同一个文件，不用再读一遍盘。
+function renderReplayIdentity(r) {
+  const box = $('#replayIdentity');
+  if (!box) return;
+  if (!r.view || !r.identity || !r.identity.ok) { box.hidden = true; return; }
+  const idn = r.identity;
+  const slotInfo = (r.slots || []).find((s) => Number(s.slot) === Number(idn.slot));
+  const nameEl = $('#replayIdentityName');
+  if (nameEl) {
+    const agent = slotInfo?.agent || (r.view.meta && r.view.meta.agent) || '未知英雄';
+    const team = slotInfo?.team ? ` · ${slotInfo.team}` : '';
+    nameEl.textContent = `${agent}${team}`;
+  }
+  const manual = idn.confidence === 'manual';
+  const tag = $('#replayIdentityTag');
+  if (tag) {
+    tag.textContent = manual ? '手动指定' : '自动识别';
+    tag.dataset.mode = manual ? 'manual' : 'auto';
+  }
+  const why = $('#replayIdentityWhy');
+  if (why) why.textContent = idn.reason || '';
+  box.hidden = false;
+}
+
+function renderSelfPicker(r) {
+  const box = $('#replayPickSelf');
+  if (!box) return;
+  const show = Boolean((r.needSelf || r.pickingSelf) && (r.slots || []).length);
+  box.hidden = !show;
+  if (!show) return;
+  const note = $('#replayPickSelfNote');
+  if (note) {
+    note.textContent = r.identityNote
+      ? `没能自动认出你（${r.identityNote}）。点一下你的英雄，整页分析会切到那个视角。`
+      : '回放是服务器侧录像，本身不记录「谁在录制」。点一下你的英雄，整页分析就会切换到这个视角。';
+  }
+  const grid = $('#replayPickSelfGrid');
+  if (!grid) return;
+  grid.innerHTML = (r.slots || []).map((s) => `
+    <button class="replay-pickself-item" data-pick-slot="${Number(s.slot)}">
+      <span class="replay-pickself-team">${esc(s.team || '')}</span>
+      <b>${esc(s.agent || '未知英雄')}</b>
+      <span class="replay-pickself-idx">第 ${Number(s.slot) + 1} 号</span>
+    </button>`).join('');
+}
+
+async function chooseReplaySelf(slot) {
+  if (!api.replayChooseSelf) { toast('当前版本不支持切换视角。', 'error'); return; }
   state.replay.loading = true;
   renderReplay();
   try {
-    const res = await api.replayParse();
+    const res = await api.replayChooseSelf(slot);
+    if (!res || !res.ok) {
+      state.replay.loading = false;
+      toast(res?.error || '切换视角失败', 'error');
+      renderReplay();
+      return;
+    }
+    state.replay = {
+      ...state.replay,
+      view: res.analysis, raw: res.raw, info: res.info || state.replay.info, demo: false,
+      loading: false, needSelf: false, pickingSelf: false,
+      slots: res.slots || state.replay.slots, identity: res.identity || null, identityNote: '',
+      vitals: res.vitals || state.replay.vitals || null,
+      previous: readPrevReplayScore(), focusRound: null, focusT: null, focusStartMs: null,
+      shotMode: 'focus', savedScore: false, brief: null, checks: {}, scoreOpen: false,
+    };
+    toast('已切换到你选的视角');
+  } catch (error) {
+    state.replay.loading = false;
+    toast(error.message || '切换视角失败', 'error');
+  }
+  renderReplay();
+}
+
+async function importReplay(options = {}) {
+  if (!api.replayParse) { toast('当前版本不支持录像分析。', 'error'); return; }
+  // 带 filePath 时直接解析这一份（「继续分析上次那场」），不再弹文件对话框。
+  const filePath = options && options.filePath ? String(options.filePath) : '';
+  state.replay.loading = true;
+  renderReplay();
+  try {
+    const res = await api.replayParse(filePath ? { filePath } : undefined);
     if (!res || res.canceled) {
       state.replay.loading = false;
       renderReplay();
       return;
     }
-    if (!res.ok) throw new Error(res.error || '回放解析失败');
-    state.replay = { view: res.analysis, raw: res.raw, info: res.info || null, demo: false, fileName: res.fileName || '', loading: false };
+    if (!res.ok) {
+      // 解析失败要给出真正的原因（版本没适配 / 文件损坏），不能只丢一句「可能损坏」。
+      state.replay.loading = false;
+      showReplayDiagnostic(res.error, res.hint);
+      renderReplay();
+      return;
+    }
+    // 认出人了就直接出分析；认不出（没同步战绩、或同组同名英雄）就把十人摆出来让用户点一下。
+    if (res.needSelf) {
+      state.replay = {
+        ...state.replay,
+        view: null, raw: null, info: res.info || null, demo: false,
+        fileName: res.fileName || '', filePath: res.filePath || filePath,
+        loading: false, needSelf: true, slots: res.slots || [], identityNote: res.identity?.reason || '',
+        vitals: res.vitals || null,
+      };
+      renderReplay();
+      refreshReplayEnv();
+      return;
+    }
+    // 合并而不是整体替换：分组、段位、参考值展开这些用户选择不该因为重新导入被清掉。
+    state.replay = {
+      ...state.replay,
+      view: res.analysis, raw: res.raw, info: res.info || null, demo: false, fileName: res.fileName || '', filePath: res.filePath || filePath,
+      loading: false, needSelf: false, pickingSelf: false,
+      slots: res.slots || [], identityNote: '', vitals: res.vitals || state.replay.vitals || null,
+      identity: res.identity || null,
+      // 「较上一局」读一次就固化，重绘不会漂。
+      previous: readPrevReplayScore(), focusRound: null, focusT: null, focusStartMs: null, shotMode: 'focus', savedScore: false, brief: null, checks: {}, scoreOpen: false,
+    };
     toast(`已解析 ${res.fileName || '回放'}${res.info?.withView ? ` · ${res.info.withView} 帧含视角` : ''}`);
+    // 路径记忆写盘了，界面上的「上次那场」要跟着换。
+    refreshReplayEnv();
   } catch (error) {
     state.replay.loading = false;
     toast(error.message || '回放解析失败', 'error');
@@ -2556,7 +3266,146 @@ async function importReplay() {
   renderReplay();
 }
 
+// 回放目录探测与「上次那场」：主进程负责扫盘，这里只渲染结果。
+// 只在进页面时自动刷一次，避免每次重绘都去扫一遍所有盘符。
+async function refreshReplayEnv() {
+  if (!api.replayEnv) return;
+  try {
+    state.replay.env = await api.replayEnv();
+  } catch (error) {
+    state.replay.env = { ok: false, error: String(error?.message || error), dirs: [], last: null };
+  }
+  state.replay.envLoaded = true;
+  renderReplayRecent();
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (!n) return '';
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(n / 1024 / 1024))} MB`;
+}
+
+// 回放的修改时间就是「这局打完的时刻」，带上它用户才认得出是哪一场。
+function formatReplayTime(ms) {
+  const n = Number(ms) || 0;
+  if (!n) return '';
+  const d = new Date(n);
+  const p = (x) => String(x).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function renderReplayRecent() {
+  const env = state.replay.env;
+  const box = $('#replayRecent');
+  const btn = $('#replayLastButton');
+  const last = env && env.ok ? env.last : null;
+  if (btn) {
+    btn.hidden = !last || !last.file;
+    btn.title = last ? `直接解析 ${last.file}` : '';
+  }
+  if (!box) return;
+  if (!last && !(env && env.ok && env.dirs && env.dirs.length)) { box.hidden = true; return; }
+  const bits = [];
+  if (last) {
+    const size = formatFileSize(last.size);
+    bits.push(`<b>上次打开</b> <code>${esc(last.name || '')}</code>${size ? ` · ${size}` : ''}`);
+    const when = formatReplayTime(last.mtime);
+    if (when) bits.push(`<span class="replay-recent-time">${when}</span>`);
+    bits.push(`<span class="replay-recent-dir">${esc(last.dir || '')}</span>`);
+  }
+  const dir = env && env.ok && env.dirs && env.dirs[0];
+  if (dir) {
+    bits.push(`<b>已自动找到回放目录</b> <span class="replay-recent-dir">${esc(dir.dir)}</span> · ${dir.count} 个回放`);
+  }
+  box.innerHTML = bits.join('<span class="replay-recent-sep">|</span>');
+  box.hidden = false;
+  hydrateIcons(box);
+}
+
 function bindEvents() {
+  // 录像页联动：结论里的回合号、数据 ID、逐枪筛选都走这一处委托，
+  // 避免每次重绘都要重新挂事件。
+  document.addEventListener('click', (event) => {
+    // 指标分组：只重绘指标表，不重跑简报。
+    const groupBtn = event.target.closest('[data-metric-group]');
+    if (groupBtn) {
+      state.replay.group = groupBtn.dataset.metricGroup || 'all';
+      if (state.replay.brief) renderReplayMetrics(state.replay.brief);
+      return;
+    }
+    // 段位参考带切换：ref 是在 buildBrief 里算的，必须重跑。
+    const rankBtn = event.target.closest('[data-ref-rank]');
+    if (rankBtn) {
+      state.replay.rank = rankBtn.dataset.refRank || 'plat';
+      renderReplay();
+      return;
+    }
+    const refToggle = event.target.closest('[data-ref-toggle]');
+    if (refToggle) {
+      state.replay.refOpen = !state.replay.refOpen;
+      if (state.replay.brief) renderReplayRefBar(state.replay.brief);
+      return;
+    }
+    const dataEl = event.target.closest('[data-data-id]');
+    if (dataEl) { focusMetric(dataEl.dataset.dataId); return; }
+    // 总分构成：展开/收起
+    const scoreToggle = event.target.closest('[data-score-toggle]');
+    if (scoreToggle) {
+      const box = $('#scoreBreakdown');
+      if (box) {
+        state.replay.scoreOpen = box.hidden;
+        box.hidden = !state.replay.scoreOpen;
+        scoreToggle.setAttribute('aria-expanded', state.replay.scoreOpen ? 'true' : 'false');
+        scoreToggle.textContent = state.replay.scoreOpen ? '收起构成' : '看构成';
+      }
+      return;
+    }
+    // 待核对：标记后重跑简报，未核验的结论不许当定论
+    const checkBtn = event.target.closest('[data-check-id]');
+    if (checkBtn) {
+      const r = state.replay || {};
+      const id = checkBtn.dataset.checkId;
+      const next = checkBtn.dataset.checkState || 'pending';
+      r.checks = r.checks || {};
+      if (next === 'pending') delete r.checks[id];
+      else r.checks[id] = next;
+      renderReplay();
+      const label = next === 'confirmed' ? '已标记为核对通过' : (next === 'rejected' ? '已标记为无法核对，相关结论已撤下' : '已撤销标记');
+      toast(label);
+      return;
+    }
+    const jumpClear = event.target.closest('[data-jump-clear]');
+    if (jumpClear) { setReplayFocus(state.replay.focusRound, null); return; }
+    const shotTab = event.target.closest('[data-shot-mode]');
+    if (shotTab) {
+      state.replay.shotMode = shotTab.dataset.shotMode;
+      if (state.replay.brief) renderReplayShots(state.replay.brief);
+      return;
+    }
+    const jump = event.target.closest('[data-jump-round]');
+    if (jump) {
+      const t = jump.dataset.jumpT === '' ? null : Number(jump.dataset.jumpT);
+      setReplayFocus(Number(jump.dataset.jumpRound), Number.isFinite(t) ? t : null);
+      return;
+    }
+    const roundRow = event.target.closest('.replay-round-row[data-round]');
+    if (roundRow) { setReplayFocus(Number(roundRow.dataset.round), null); return; }
+    const shotRow = event.target.closest('.replay-shot-row[data-round][data-t]');
+    if (shotRow && shotRow.dataset.round) {
+      const rn = Number(shotRow.dataset.round);
+      const tt = Number(shotRow.dataset.t);
+      // 同一回合内点某一枪：只挪定位，不再切换回合（切换会把它关掉）。
+      if (state.replay.focusRound === rn) {
+        state.replay.focusT = tt;
+        renderJumpNote();
+        shotRow.classList.add('flash');
+        setTimeout(() => shotRow.classList.remove('flash'), 1600);
+      } else {
+        setReplayFocus(rn, tt);
+      }
+    }
+  });
   document.addEventListener('error', (event) => {
     if (event.target instanceof HTMLImageElement) event.target.style.display = 'none';
   }, true);
@@ -2654,7 +3503,23 @@ function bindEvents() {
   $('#dataImportButton').addEventListener('click', importData);
   $('#exportButton').addEventListener('click', exportData);
   bindDeepEvents();
-  $('#replayImportButton')?.addEventListener('click', importReplay);
+  $('#replayImportButton')?.addEventListener('click', () => importReplay());
+  $('#replaySwitchSelf')?.addEventListener('click', () => {
+    if (!(state.replay.slots || []).length) { toast('这份回放没解出十人视角，无法切换。', 'error'); return; }
+    state.replay.pickingSelf = true;
+    renderReplay();
+  });
+  $('#replayPickSelfGrid')?.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-pick-slot]');
+    if (!btn) return;
+    chooseReplaySelf(Number(btn.getAttribute('data-pick-slot')));
+  });
+  // 一键重解析上次那场：路径由主进程记住，不弹对话框。
+  $('#replayLastButton')?.addEventListener('click', () => {
+    const last = state.replay.env && state.replay.env.last;
+    if (!last || !last.file) { toast('还没记住上次的回放，先选一个文件。', 'error'); return; }
+    importReplay({ filePath: last.file });
+  });
   $('#replayDemoButton')?.addEventListener('click', loadDemoReplay);
   $('#reportPdfButton')?.addEventListener('click', () => exportReport('pdf'));
   $('#reportImageButton')?.addEventListener('click', () => exportReport('image'));

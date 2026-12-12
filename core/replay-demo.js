@@ -69,9 +69,24 @@ function buildDemoReplay(options = {}) {
     // 本人移动轨迹：沿一条弧线推进，视角扫过若干个交战角
     const baseX = 300 + ri * 20;
     const baseY = 800 - ri * 15;
+    // 每枪前迈一步再停住：帧间隔 120ms，一次 48cm 位移 ≈ 4m/s 的瞬时速度，
+    // 下一帧不再动 → 开火瞬间停稳。第 2、4 枪故意让这一步跨过开火点，
+    // 用来演示「没停住就开枪」。位移总量很小，不影响热力图与站位。
+    const shotRels = Array.from({ length: s.duel }, (_, d) => 6000 + d * 5000 + (ri % 3) * 800);
+    const steps = [];
+    shotRels.forEach((a, i) => {
+      steps.push({ from: a - 380, to: a - 260, dx: 48 });
+      if (i === 1 || i === 3) steps.push({ from: a - 60, to: a + 60, dx: 48 });
+    });
+    const stepAt = (rel) => steps.reduce((sum, st) => {
+      if (rel <= st.from) return sum;
+      return sum + st.dx * Math.min(1, (rel - st.from) / (st.to - st.from));
+    }, 0);
+
     moves.push(...makeMoves(self, start, end, 120, (t) => {
       const p = (t - start) / (end - start);
-      const x = baseX + Math.sin(p * Math.PI) * 220;
+      const rel = t - start;
+      const x = baseX + Math.sin(p * Math.PI) * 220 + stepAt(rel);
       const y = baseY - p * 500;
       // 视角从扫点（快速转）到架点（稳定）循环
       const sweep = Math.sin(t / 900) * 0.9 + Math.floor(t / 4000) * 0.35;
@@ -112,7 +127,7 @@ function buildDemoReplay(options = {}) {
       const ft = start + 6000 + d * 5000 + (ri % 3) * 800;
       const victim = aliveEnemies[d % aliveEnemies.length];
       const vmAt = { x: 1800 + (d % 3) * 120, y: 200 + (d % 3) * 150 };
-      const shooterAt = { x: baseX + Math.sin(((ft - start) / (end - start)) * Math.PI) * 220, y: baseY - ((ft - start) / (end - start)) * 500 };
+      const shooterAt = { x: baseX + Math.sin(((ft - start) / (end - start)) * Math.PI) * 220 + stepAt(ft - start), y: baseY - ((ft - start) / (end - start)) * 500 };
       const dist = Math.hypot(shooterAt.x - vmAt.x, shooterAt.y - vmAt.y) / 100;
       // 准星朝向目标 + 本回合偏差（制造可分析误差）
       const desiredYaw = Math.atan2(vmAt.y - shooterAt.y, vmAt.x - shooterAt.x);

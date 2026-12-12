@@ -191,7 +191,19 @@ function normalizeReplay(raw = {}) {
       agent: String(meta.agent || ''),
     },
     players,
-    selfGuid: selfPlayer ? selfPlayer.guid : '',
+    // 真实回放的 players 名单解不出来（字段不下发），「我是谁」是主进程按战绩认出来、
+    // 直接写在 raw.selfGuid 上的。这里必须以它为准，否则会被 selfPlayer 覆盖成空，
+    // 整页分析全空 —— 这个坑踩过一次，别再改回去。
+    selfGuid: guidStr(raw.selfGuid) || (selfPlayer ? selfPlayer.guid : ''),
+    selfSlot: raw.selfSlot === undefined ? null : raw.selfSlot,
+    slots: (Array.isArray(raw.slots) ? raw.slots : []).map((s) => ({
+      slot: num(s.slot),
+      guid: guidStr(s.guid),
+      subject: guidStr(s.subject),
+      agentId: guidStr(s.agentId),
+      agent: String(s.agent || ''),
+      team: String(s.team || ''),
+    })),
     rounds, moves, shots, kills, damage, abilities, economy, bomb,
   };
 }
@@ -279,8 +291,10 @@ function aimProfile(replay) {
   for (const shot of shots) {
     const sm = moveNear(mine, shot.t, 150) || shot;
     if (sm.yaw === null && shot.yaw === null) continue;
-    const yaw = num(sm.yaw) ?? shot.yaw;
-    const pitch = num(sm.pitch) ?? shot.pitch;
+    // 开火瞬间以「开火事件自带的视角」为准，取不到才退回最近的移动帧。
+    // 移动帧的朝向是采样点，和真正扣扳机那一下可能差很多，不能优先用。
+    const yaw = num(shot.yaw) ?? num(sm.yaw);
+    const pitch = num(shot.pitch) ?? num(sm.pitch);
     const target = victimPosAt(shot);
     let errYawDeg = null;
     let errPitchDeg = null;
@@ -338,8 +352,12 @@ function aimProfile(replay) {
       out._preAimHit += 1;
     }
 
+    const shotRound = roundAt(replay, shot.t);
     out.entries.push({
       t: shot.t,
+      // 回合锚点：文字结论、逐枪表、回合时间线靠这个字段对齐，别在渲染层再猜。
+      round: shotRound ? shotRound.index : null,
+      side: shotRound ? shotRound.side : null,
       weapon: shot.weapon || null,
       distance: roundN(distance),
       range: rangeLabel(distance),
@@ -408,6 +426,8 @@ function preAimProfile(replay) {
   if (myShots.length) {
     let aimed = 0;
     let counted = 0;
+    // 逐回合留档：归因要能回答「哪一边没架、架好的回合赢没赢」，只给一个总比例不够。
+    out.byRound = [];
     for (const round of replay.rounds) {
       const inRound = myShots.filter((s) => round.startMs === null || (s.t >= round.startMs && s.t <= (round.endMs ?? Infinity)));
       if (!inRound.length) continue;
@@ -416,9 +436,16 @@ function preAimProfile(replay) {
       if (before.length < 2) continue;
       const held = before[before.length - 1].t - before[0].t;
       const stable = before.every((m) => Math.abs(angleDeltaDeg(m.yaw * DEG, before[before.length - 1].yaw * DEG) || 0) <= PREAIM_TOL);
+      const ok = stable && held >= PREAIM_HOLD;
       counted += 1;
-      if (stable && held >= PREAIM_HOLD) aimed += 1;
+      if (ok) aimed += 1;
+      out.byRound.push({
+        round: round.index, side: round.side, win: round.win === true,
+        aimed: ok, heldMs: Math.round(held), org: before[0].yaw === null ? null : Math.round(before[0].yaw * DEG),
+      });
     }
+    out.counted = counted;
+    out.aimed = aimed;
     out.firstDuelPreAimed = roundN(share(aimed, counted));
   }
   return out;
@@ -426,7 +453,15 @@ function preAimProfile(replay) {
 
 // ---------- 3. 首接触 / 补枪 ----------
 
-/** 首杀、首死、Trade、补枪延迟——基于击杀时间线，不依赖视角。 */
+/**
+ * 首杀、首死、补枪——基于击杀时间线，不依赖视角。
+ *
+ * 补枪要能解释「为什么慢」，所以每条补枪记录额外算三个量：
+ *   - gapM         ：队友阵亡点到补枪者开火位置的水平距离（能不能够得着）
+ *   - nearestMateM ：阵亡那一刻到最近存活队友的距离（有没有人能补）
+ *   - delayMs      ：阵亡到凶手被换掉的时间差（反应还是没人在看）
+ * 三者都为 null 时，简报层不许对「为什么没补上」下结论。
+ */
 function contactProfile(replay) {
   const self = replay.selfGuid;
   const me = replay.players.find((p) => p.guid === self);
@@ -437,42 +472,108 @@ function contactProfile(replay) {
   const myTeam = me ? me.team : '';
   const isOurKill = (k) => (myTeam ? teamOf(k.killer) === myTeam : k.killer === self);
   const isOurDeath = (k) => (myTeam ? teamOf(k.victim) === myTeam : k.victim === self);
+  const byGuid = movesByGuid(replay);
+  const mateGuids = replay.players
+    .filter((p) => p.guid && p.guid !== self && (myTeam ? p.team === myTeam : false))
+    .map((p) => p.guid);
 
-  const out = { rounds: 0, firstKills: 0, firstDeaths: 0, trades: 0, tradeChances: 0, tradesForMe: 0, tradeDelayMs: [], entries: [] };
+  const deathPointOf = (k) => {
+    const x = num(k.deathX) ?? null;
+    const y = num(k.deathY) ?? null;
+    if (x !== null && y !== null) return { x, y };
+    const vm = moveNear(byGuid.get(k.victim) || [], k.t, 1500);
+    return vm && vm.x !== null ? { x: vm.x, y: vm.y } : null;
+  };
+  const mateAt = (guid, t) => {
+    const m = moveNear(byGuid.get(guid) || [], t, 1500);
+    return m && m.x !== null ? { x: m.x, y: m.y } : null;
+  };
+
+  const out = {
+    rounds: 0, firstKills: 0, firstDeaths: 0, firstDeathsEarly: 0,
+    trades: 0, tradeChances: 0, tradesForMe: 0, tradeDelayMs: [], tradeGapMs: [],
+    entries: [], tradeEntries: [],
+  };
+
   for (const round of replay.rounds) {
-    const inRound = replay.kills.filter((k) => round.startMs === null || (k.t >= round.startMs && k.t <= (round.endMs ?? Infinity)))
+    const inRound = replay.kills
+      .filter((k) => round.startMs === null || (k.t >= round.startMs && k.t <= (round.endMs ?? Infinity)))
       .sort((a, b) => a.t - b.t);
     out.rounds += 1;
-    if (!inRound.length) continue;
-    const first = inRound[0];
-    if (isOurKill(first)) out.firstKills += 1;
-    if (isOurDeath(first)) out.firstDeaths += 1;
+    const rec = {
+      round: round.index, index: round.index, side: round.side, win: round.win,
+      startMs: round.startMs, endMs: round.endMs,
+      kills: inRound.length,
+      firstT: null, firstIsOurs: false, firstVictimIsSelf: false, firstDtMs: null,
+      tradeChances: 0, trades: 0, deaths: [],
+    };
+    if (!inRound.length) { out.entries.push(rec); continue; }
 
-    // 我方有人阵亡后，队友在窗口内换掉凶手 = Trade
+    const first = inRound[0];
+    rec.firstT = first.t;
+    rec.firstIsOurs = isOurKill(first);
+    rec.firstVictimIsSelf = first.victim === self;
+    rec.firstDtMs = round.startMs === null ? null : Math.round(first.t - round.startMs);
+    if (rec.firstIsOurs) out.firstKills += 1;
+    if (isOurDeath(first)) {
+      out.firstDeaths += 1;
+      if (rec.firstDtMs !== null && rec.firstDtMs <= 15000) out.firstDeathsEarly += 1;
+    }
+
+    const deadSoFar = new Set();
     for (let i = 0; i < inRound.length; i += 1) {
       const death = inRound[i];
+      deadSoFar.add(death.victim);
       if (!isOurDeath(death)) continue;
+      const point = deathPointOf(death);
+      // 阵亡那一刻最近的队友：没人靠近 = 站位脱节，不是「没人想补」。
+      let nearestMateM = null;
+      if (point) {
+        for (const g of mateGuids) {
+          if (deadSoFar.has(g)) continue;
+          const p = mateAt(g, death.t);
+          if (!p) continue;
+          const d = distM(point, p);
+          if (d !== null && (nearestMateM === null || d < nearestMateM)) nearestMateM = d;
+        }
+      }
+      const entry = {
+        round: round.index, side: round.side, t: death.t, killer: death.killer,
+        victim: death.victim, victimIsSelf: death.victim === self,
+        weapon: death.weapon || null,
+        x: point ? Math.round(point.x) : null, y: point ? Math.round(point.y) : null,
+        nearestMateM: roundN(nearestMateM), delayMs: null, gapM: null, revengeT: null,
+      };
+
       out.tradeChances += 1;
+      rec.tradeChances += 1;
       const killer = death.killer;
-      const revenge = inRound.slice(i + 1).find((k) => k.killer && k.victim === killer && k.t - death.t <= TRADE_WINDOW);
+      const revenge = inRound.slice(i + 1)
+        .find((k) => k.killer && k.victim === killer && k.t - death.t <= TRADE_WINDOW);
       if (revenge) {
         out.trades += 1;
-        out.tradeDelayMs.push(revenge.t - death.t);
+        rec.trades += 1;
+        entry.delayMs = Math.round(revenge.t - death.t);
+        entry.revengeT = revenge.t;
+        const avenger = { x: revenge.x, y: revenge.y };
+        const gap = point && revenge.x !== null ? distM(point, avenger) : null;
+        entry.gapM = roundN(gap);
+        out.tradeDelayMs.push(entry.delayMs);
+        if (entry.gapM !== null) out.tradeGapMs.push(entry.gapM);
         if (death.victim === self) out.tradesForMe += 1;
       }
+      rec.deaths.push(entry);
+      out.tradeEntries.push(entry);
     }
-    out.entries.push({
-      round: round.index,
-      side: round.side,
-      firstKiller: first.killer,
-      firstVictim: first.victim,
-      firstIsOurs: isOurKill(first),
-      kills: inRound.length,
-    });
+    out.entries.push(rec);
   }
+
   out.tradeRate = roundN(share(out.trades, out.tradeChances));
   out.tradeDelay = out.tradeDelayMs.length ? Math.round(avg(out.tradeDelayMs)) : null;
+  out.tradeGap = out.tradeGapMs.length ? roundN(avg(out.tradeGapMs)) : null;
+  out.firstDeathRate = roundN(share(out.firstDeaths, out.rounds));
   delete out.tradeDelayMs;
+  delete out.tradeGapMs;
   return out;
 }
 
@@ -487,26 +588,39 @@ function clutchProfile(replay) {
   const me = replay.players.find((p) => p.guid === self);
   const myTeam = me ? me.team : '';
   const teamOf = (g) => (replay.players.find((p) => p.guid === guidStr(g)) || {}).team || '';
+  const byGuid = movesByGuid(replay);
+  const mine = byGuid.get(self) || [];
+  // 队伍人数按 players 表推，不硬编码 5v5（残局/自定义局人数会不同）。
+  const teamSize = (myTeam
+    ? replay.players.filter((p) => p.team === myTeam).length
+    : replay.players.filter((p) => p.guid === self || p.team === teamOf(self)).length) || 5;
+  const enemySize = replay.players.filter((p) => p.team && myTeam && p.team !== myTeam).length || 5;
+
   const out = { rounds: 0, found: [], total: 0, won: 0, forcedDuels: 0, lateAggression: 0, planted: 0, saved: 0 };
 
   for (const round of replay.rounds) {
-    const inRound = replay.kills.filter((k) => round.startMs === null || (k.t >= round.startMs && k.t <= (round.endMs ?? Infinity))).sort((a, b) => a.t - b.t);
+    const inRound = replay.kills
+      .filter((k) => round.startMs === null || (k.t >= round.startMs && k.t <= (round.endMs ?? Infinity)))
+      .sort((a, b) => a.t - b.t);
     if (!inRound.length) continue;
-    // 找到「我方只剩本人存活、对方至少 2 人」的时刻
-    let aliveUs = 5, aliveThem = 5;
+
+    // 逐击杀推演存活数，找「我方只剩本人、对方≥2」的第一刻。
+    let aliveUs = teamSize;
+    let aliveThem = enemySize;
     const dead = new Set();
+    const deadAll = new Set();
     let clutchAt = null;
     let enemiesAlive = 0;
     for (const k of inRound) {
-      if (k.victim && !dead.has(k.victim)) {
-        dead.add(k.victim);
-        const t = teamOf(k.victim);
-        if (myTeam ? t === myTeam : k.victim === self) aliveUs -= 1; else aliveThem -= 1;
+      if (k.victim && !deadAll.has(k.victim)) {
+        deadAll.add(k.victim);
+        const isOurs = myTeam ? teamOf(k.victim) === myTeam : k.victim === self;
+        if (isOurs) aliveUs -= 1; else aliveThem -= 1;
       }
-      if (aliveUs <= 1 && aliveThem >= 2 && !dead.has(self)) {
+      if (clutchAt === null && aliveUs === 1 && aliveThem >= 2 && !deadAll.has(self)) {
         clutchAt = k.t;
         enemiesAlive = aliveThem;
-        break;
+        for (const g of deadAll) dead.add(g);
       }
     }
     if (clutchAt === null) continue;
@@ -514,31 +628,67 @@ function clutchProfile(replay) {
 
     const roundEnd = round.endMs ?? (replay.meta.lengthMs || clutchAt + 60000);
     const timeLeft = roundEnd - clutchAt;
-    const plant = replay.bomb.find((b) => b.action === 'plant' && round.startMs !== null && b.t >= round.startMs && b.t <= roundEnd);
-    const myShots = replay.shots.filter((s) => s.guid === self && s.t >= clutchAt && s.t <= roundEnd);
+    const plantEvt = replay.bomb.find((b) => b.action === 'plant' && round.startMs !== null && b.t >= round.startMs && b.t <= roundEnd);
+    const plantT = plantEvt ? plantEvt.t : null;
+    const defuseEvt = replay.bomb.find((b) => b.action === 'defuse' && round.startMs !== null && b.t >= round.startMs && b.t <= roundEnd);
+    const myShots = replay.shots.filter((s) => s.guid === self && s.t >= clutchAt && s.t <= roundEnd).sort((a, b) => a.t - b.t);
+    const firstFireT = myShots.length ? myShots[0].t : null;
     const myKills = inRound.filter((k) => k.killer === self && k.t >= clutchAt);
+    const selfPos = moveNear(mine, clutchAt, 3000);
 
-    // 硬冲：残局开始 1.5s 内就开火且未下包 → 主动找人，牌面上风险高
-    const earlyFire = myShots.some((s) => s.t - clutchAt <= 1500);
-    if (earlyFire && !plant) out.forcedDuels += 1;
-    // 时间管理：剩余不到 15s 才第一次开火，通常已经来不及
-    if (myShots.length && timeLeft - (myShots[0].t - clutchAt) <= 15000) out.lateAggression += 1;
-    if (plant) out.planted += 1;
+    // 敌方最后位置：残局开始那一刻还在的对手，取最近一帧；解不出就留空。
+    const enemySeen = [];
+    for (const p of replay.players) {
+      if (!p.guid || p.guid === self) continue;
+      if (myTeam && teamOf(p.guid) === myTeam) continue;
+      if (dead.has(p.guid)) continue;
+      const m = moveNear(byGuid.get(p.guid) || [], clutchAt, 3000);
+      if (!m || m.x === null) continue;
+      enemySeen.push({
+        guid: p.guid, name: p.name || '对手', agent: p.agent || '',
+        x: Math.round(m.x), y: Math.round(m.y),
+        distM: selfPos && selfPos.x !== null ? roundN(distM(selfPos, m)) : null,
+      });
+    }
+    enemySeen.sort((a, b) => (a.distM ?? 999) - (b.distM ?? 999));
+
+    // 打完一个人有没有换位：首杀后 3 秒内移动超过 5 米。
+    let movedAfterKill = null;
+    if (myKills.length) {
+      const kt = myKills[0].t;
+      const a = moveNear(mine, kt + 200, 1200);
+      const b2 = moveNear(mine, kt + 3000, 1500);
+      if (a && b2) movedAfterKill = roundN(distM(a, b2)) ?? null;
+    }
+
+    const earlyFire = firstFireT !== null && firstFireT - clutchAt <= 1500;
+    if (earlyFire && plantT === null) out.forcedDuels += 1;
+    if (firstFireT !== null && timeLeft - (firstFireT - clutchAt) <= 15000) out.lateAggression += 1;
+    if (plantT !== null) out.planted += 1;
     if (round.win) out.won += 1;
-    // 保枪：残局认输且本人存活到最后（击杀时间线里没出现本人阵亡）
-    if (!round.win && !dead.has(self)) out.saved += 1;
+    const survived = !deadAll.has(self);
+    if (!round.win && survived) out.saved += 1;
 
     out.found.push({
       round: round.index,
       side: round.side,
+      startT: clutchAt,
       enemies: enemiesAlive,
       timeLeftSec: roundN(timeLeft / 1000),
-      planted: Boolean(plant),
+      planted: plantT !== null,
+      plantT,
+      defused: Boolean(defuseEvt),
       earlyFire,
+      firstFireT,
+      firstFireDelayMs: firstFireT === null ? null : Math.round(firstFireT - clutchAt),
       shots: myShots.length,
       kills: myKills.length,
+      killTs: myKills.map((k) => k.t),
+      survived,
+      movedAfterKill,
+      enemySeen,
       win: round.win,
-      verdict: verdictOfClutch({ enemiesAlive, timeLeft, plant: Boolean(plant), earlyFire }),
+      verdict: verdictOfClutch({ enemiesAlive, timeLeft, plant: plantT !== null, earlyFire }),
     });
   }
   out.rounds = out.found.length;
@@ -601,19 +751,41 @@ function economyProfile(replay) {
 function utilityProfile(replay) {
   const self = replay.selfGuid;
   const mine = replay.abilities.filter((a) => a.guid === self);
-  const out = { used: mine.length, byKind: {}, flashAssist: null, avgToContactMs: null, entries: [] };
+  const myDamage = replay.damage.filter((d) => d.attacker === self);
+  const out = {
+    used: mine.length, byKind: {}, flashAssist: null, avgToContactMs: null, entries: [],
+    followUp: { casts: 0, withDamage: 0, share: null, avgDamage: null, totalDamage: 0 },
+  };
   const counts = new Map();
   for (const a of mine) counts.set(a.kind, (counts.get(a.kind) || 0) + 1);
   out.byKind = Object.fromEntries([...counts.entries()].sort((a, b) => b[1] - a[1]));
 
   const delays = [];
+  const followDamages = [];
   for (const a of mine) {
     const nextKill = replay.kills.find((k) => k.t >= a.t && k.t - a.t <= 5000);
     const delay = nextKill ? nextKill.t - a.t : null;
     if (delay !== null) delays.push(delay);
-    out.entries.push({ t: a.t, kind: a.kind, x: a.x, y: a.y, toKillMs: delay === null ? null : Math.round(delay) });
+    // 道具后换血：交出技能后 5 秒内本人造成的伤害合计。
+    // 这段窗口打得出来，说明道具换到了空间；一点伤害都没有，等于技能白交。
+    const dmg = myDamage
+      .filter((d) => d.t >= a.t && d.t <= a.t + 5000)
+      .reduce((sum, d) => sum + (num(d.amount) || 0), 0);
+    followDamages.push(dmg);
+    if (dmg > 0) out.followUp.withDamage += 1;
+    out.followUp.totalDamage += dmg;
+    const r = roundAt(replay, a.t);
+    out.entries.push({
+      t: a.t, kind: a.kind, x: a.x, y: a.y,
+      round: r ? r.index : null, side: r ? r.side : null,
+      toKillMs: delay === null ? null : Math.round(delay),
+      followDamage: Math.round(dmg),
+    });
   }
   out.avgToContactMs = delays.length ? Math.round(avg(delays)) : null;
+  out.followUp.casts = mine.length;
+  out.followUp.share = roundN(share(out.followUp.withDamage, mine.length));
+  out.followUp.avgDamage = followDamages.length ? Math.round(avg(followDamages)) : null;
   return out;
 }
 
@@ -657,6 +829,8 @@ function timeline(replay) {
       side: r.side,
       win: r.win,
       result: r.result,
+      startMs: r.startMs,
+      endMs: r.endMs,
       durationSec: r.startMs !== null && r.endMs !== null ? roundN((r.endMs - r.startMs) / 1000) : null,
       kills: inRound.length,
       myKills: inRound.filter((k) => k.killer === replay.selfGuid).length,
@@ -665,7 +839,181 @@ function timeline(replay) {
   });
 }
 
-// ---------- 9. 下一场目标 ----------
+// ---------- 9. 急停 / 开火时停稳 ----------
+
+/**
+ * 急停：开火前有没有把速度降下来。
+ *
+ * 回放里没有键盘输入，所以**算不出**「有没有按反向键」；能算的是物理结果——
+ * 开火那一刻人还在不在动。口径分三档：
+ *   - 本来就没动（开火前 500ms 一直低于 NEED_STOP_SPEED）：不需要急停，不进分母
+ *   - 需要停并且停住了（开火瞬间 <= STOP_SPEED）：成功
+ *   - 需要停但没停住：失败，并记下开火时还带着多少速度、停稳了多久
+ * 速度用相邻位置帧求差（坐标单位是厘米，先 /100 转米）；帧间隔超过
+ * LOW_FPS_MS 的样本标精度不足，不参与比例计算。
+ */
+const STOP_SPEED = 0.6;        // m/s：开火瞬间低于这个算「停稳了」
+const NEED_STOP_SPEED = 1.2;   // m/s：开火前 500ms 内超过这个才算「本来在跑，需要停」
+const STOP_LOOKBACK = 500;     // ms：往回看多久判断「本来在不在动」
+const LOW_FPS_MS = 200;        // ms：帧间隔超过这个，速度误差太大
+
+function counterStrafeProfile(replay) {
+  const byGuid = movesByGuid(replay);
+  const mine = (byGuid.get(replay.selfGuid) || [])
+    .filter((m) => num(m.t) !== null && num(m.x) !== null && num(m.y) !== null)
+    .sort((a, b) => a.t - b.t);
+  const out = {
+    available: false, total: 0, needStop: 0, stopped: 0, moving: 0, noNeed: 0,
+    successRate: null, lowPrecision: 0, frameMs: null, stillMsMedian: null,
+    bySide: { attack: { needStop: 0, stopped: 0 }, defense: { needStop: 0, stopped: 0 } },
+    byRound: [], samples: [],
+  };
+  if (mine.length < 3) return out;
+  out.available = true;
+
+  // 帧间隔中位数：决定速度估计能不能信
+  const gaps = [];
+  for (let i = 1; i < mine.length; i += 1) {
+    const d = mine[i].t - mine[i - 1].t;
+    if (d > 0 && d < 60000) gaps.push(d);
+  }
+  gaps.sort((a, b) => a - b);
+  out.frameMs = gaps.length ? Math.round(gaps[Math.floor(gaps.length / 2)]) : null;
+
+  // 每一段相邻帧的平均速度（m/s）
+  const segs = [];
+  for (let i = 1; i < mine.length; i += 1) {
+    const a = mine[i - 1];
+    const b = mine[i];
+    const dt = (b.t - a.t) / 1000;
+    if (!(dt > 0) || dt > 10) continue;
+    const dist = Math.hypot(b.x - a.x, b.y - a.y) / 100;
+    segs.push({ t0: a.t, t1: b.t, v: dist / dt });
+  }
+  if (!segs.length) return out;
+
+  const segAt = (t) => segs.find((s) => t >= s.t0 && t <= s.t1) || null;
+  const segsBefore = (t, ms) => segs.filter((s) => s.t1 <= t && s.t1 >= t - ms);
+
+  const sideKey = (side) => (side === 'defense' ? 'defense' : (side === 'attack' ? 'attack' : null));
+  const roundOf = (t) => (replay.rounds || []).find((r) => t >= r.startMs && t <= (r.endMs ?? Infinity)) || null;
+
+  const shots = (replay.shots || [])
+    .filter((s) => s.guid === replay.selfGuid && num(s.t) !== null)
+    .sort((a, b) => a.t - b.t);
+
+  const perRound = new Map();
+  for (const shot of shots) {
+    // 开火瞬间速度：取跨过开火点的那一段；取不到就退到最近一段
+    let seg = segAt(shot.t);
+    let lowPrecision = false;
+    if (!seg) {
+      const nearest = segs.reduce((best, s) => (Math.abs((s.t0 + s.t1) / 2 - shot.t) < Math.abs((best.t0 + best.t1) / 2 - shot.t) ? s : best), segs[0]);
+      seg = nearest;
+      lowPrecision = true;
+    }
+    if (seg.t1 - seg.t0 > LOW_FPS_MS) lowPrecision = true;
+    const vShot = roundN(seg.v);
+
+    // 开火前这段时间里的最高速度：判断「本来在不在跑」
+    const before = segsBefore(shot.t, STOP_LOOKBACK);
+    const vBefore = before.length ? roundN(Math.max(...before.map((s) => s.v))) : vShot;
+    const needStop = vBefore !== null && vBefore >= NEED_STOP_SPEED;
+    const stopped = vShot !== null && vShot <= STOP_SPEED;
+
+    // 已经静止了多久：从开火往前数，连续低于 STOP_SPEED 的时长
+    let stillMs = 0;
+    for (let i = before.length - 1; i >= 0; i -= 1) {
+      if (before[i].v > STOP_SPEED) break;
+      stillMs += before[i].t1 - before[i].t0;
+    }
+    if (stopped && seg) stillMs += Math.max(0, Math.min(shot.t - seg.t0, seg.t1 - seg.t0));
+    stillMs = Math.round(stillMs);
+
+    const r = roundOf(shot.t);
+    const row = {
+      t: shot.t, round: r ? r.index : null, side: r ? r.side : null,
+      vShot, vBefore, needStop, stopped, stillMs, lowPrecision,
+      headshot: shot.headshot === true, hit: shot.hit === true,
+    };
+    out.samples.push(row);
+
+    if (!needStop) out.noNeed += 1;
+    else {
+      out.needStop += 1;
+      const key = sideKey(row.side);
+      if (key) out.bySide[key].needStop += 1;
+      if (stopped) {
+        out.stopped += 1;
+        if (key) out.bySide[key].stopped += 1;
+      } else out.moving += 1;
+    }
+    if (lowPrecision) out.lowPrecision += 1;
+
+    if (row.round !== null) {
+      if (!perRound.has(row.round)) perRound.set(row.round, { round: row.round, side: row.side, needStop: 0, stopped: 0, moving: 0 });
+      const pr = perRound.get(row.round);
+      if (row.needStop) { pr.needStop += 1; if (row.stopped) pr.stopped += 1; else pr.moving += 1; }
+    }
+  }
+
+  out.total = out.samples.length;
+  out.successRate = out.needStop ? roundN(share(out.stopped, out.needStop)) : null;
+  const stills = out.samples.filter((s) => s.needStop && s.stopped).map((s) => s.stillMs).sort((a, b) => a - b);
+  out.stillMsMedian = stills.length ? stills[Math.floor(stills.length / 2)] : null;
+  out.byRound = [...perRound.values()].sort((a, b) => a.round - b.round);
+  return out;
+}
+
+// ---------- 10. 击杀流水与本人统计 ----------
+
+/** 每条击杀带回合锚点与阵营标记，供简报层直接把结论指回回合。 */
+function killLog(replay) {
+  const self = replay.selfGuid;
+  const me = replay.players.find((p) => p.guid === self);
+  const myTeam = me ? me.team : '';
+  const teamOf = (g) => (replay.players.find((p) => p.guid === guidStr(g)) || {}).team || '';
+  return replay.kills
+    .map((k) => {
+      const r = roundAt(replay, k.t);
+      const killerOurs = myTeam ? teamOf(k.killer) === myTeam : k.killer === self;
+      const victimOurs = myTeam ? teamOf(k.victim) === myTeam : k.victim === self;
+      return {
+        t: k.t,
+        round: r ? r.index : null,
+        side: r ? r.side : null,
+        killer: k.killer, victim: k.victim,
+        killerIsSelf: k.killer === self,
+        victimIsSelf: k.victim === self,
+        killerOurs, victimOurs,
+        headshot: Boolean(k.headshot),
+        weapon: k.weapon || null,
+      };
+    })
+    .sort((a, b) => a.t - b.t);
+}
+
+/** 本人击杀/阵亡/爆头/伤害，供 KD、爆头率、ADR 与历史基线对照。 */
+function selfStats(replay) {
+  const self = replay.selfGuid;
+  const kills = replay.kills.filter((k) => k.killer === self);
+  const deaths = replay.kills.filter((k) => k.victim === self);
+  const damage = replay.damage.filter((d) => d.attacker === self)
+    .reduce((sum, d) => sum + (num(d.amount) || 0), 0);
+  const rounds = replay.rounds.length;
+  return {
+    kills: kills.length,
+    deaths: deaths.length,
+    headshotKills: kills.filter((k) => k.headshot).length,
+    headshotRate: roundN(share(kills.filter((k) => k.headshot).length, kills.length)),
+    kd: deaths.length ? roundN(kills.length / deaths.length, 2) : (kills.length ? roundN(kills.length, 2) : null),
+    damage,
+    adr: rounds ? roundN(damage / rounds) : null,
+    rounds,
+  };
+}
+
+// ---------- 10. 下一场目标 ----------
 
 function targetsFrom(view) {
   const out = [];
@@ -703,6 +1051,7 @@ function analyzeReplay(raw = {}) {
   const economy = economyProfile(replay);
   const utility = utilityProfile(replay);
   const position = positionProfile(replay);
+  const counterStrafe = counterStrafeProfile(replay);
   const rounds = timeline(replay);
   const view = {
     meta: replay.meta,
@@ -715,7 +1064,9 @@ function analyzeReplay(raw = {}) {
       rounds: replay.rounds.length,
       viewAvailable: aim.available,
     },
-    aim, preAim, contact, clutch, economy, utility, position, rounds,
+    aim, preAim, contact, clutch, economy, utility, position, counterStrafe, rounds,
+    killLog: killLog(replay),
+    selfStats: selfStats(replay),
   };
   view.targets = targetsFrom(view);
   return view;
@@ -727,7 +1078,9 @@ const replayApi = {
   num, roundN, avg, share, clamp, angleDeltaDeg, angDeg, distM, rangeLabel,
   crosshairHeightAt, normalizeReplay, analyzeReplay,
   aimProfile, preAimProfile, contactProfile, clutchProfile,
-  economyProfile, utilityProfile, positionProfile, timeline, targetsFrom,
+  economyProfile, utilityProfile, positionProfile, counterStrafeProfile, timeline, targetsFrom,
+  STOP_SPEED, NEED_STOP_SPEED,
+  killLog, selfStats,
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = replayApi;

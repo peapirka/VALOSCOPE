@@ -562,8 +562,37 @@ test('callout-based mapping rotates to match the displayIcon minimap', () => {
   assert.ok(Math.abs(point.y - 0.02) < 0.01);
 });
 
-test('minimap mask drops points outside the grey map silhouette', () => {
-  const meta = { callouts: [{ location: { x: 0, y: 0 } }, { location: { x: 1000, y: 1000 } }] };
+test('worldPoint follows the per-map calibration instead of guessing', () => {
+  // 回放角色坐标和官方 API 不是同一个原点：只按 scale 投，实测只有两成落在图上。
+  // 标定把朝向/缩放/平移固定成数据，这里锁住「按标定算」和「没标定就不投」两条。
+  const meta = {
+    xMultiplier: 0.000072, yMultiplier: -0.000072, xScalarToAdd: 0.454789, yScalarToAdd: 0.917752,
+  };
+  const calib = {
+    orientation: 'antitranspose', scaleX: 1, scaleY: 1, offsetX: 0.3917, offsetY: 0.3504,
+  };
+  // 莲华古城实测的本人活动范围中心附近，人工核对过落在小地图内
+  const point = A.worldPoint(5000, 0, meta, calib);
+  assert.ok(point, '有标定时必须能投出来');
+  assert.ok(point.x >= 0 && point.x <= 1 && point.y >= 0 && point.y <= 1);
+  assert.ok(A.worldPoint(5000, 0, meta, null) === null, '没标定就不能投，别拿 callout 边界硬凑');
+  assert.ok(A.worldPoint(5000, 0, meta, { orientation: 'unknown-orientation' }) === null);
+  // 越界的点直接丢掉，不夹到边上
+  assert.ok(A.worldPoint(1e9, 0, meta, calib) === null);
+});
+
+test('worldPoint applies per-axis scale before the offset', () => {
+  const meta = { xMultiplier: 0.001, yMultiplier: -0.001, xScalarToAdd: 0, yScalarToAdd: 1 };
+  const calib = { orientation: 'none', scaleX: 0.5, scaleY: 0.5, offsetX: 0.1, offsetY: 0.1 };
+  const point = A.worldPoint(400, 200, meta, calib);
+  // u = 0.4, v = 0.8 -> 缩放 0.2/0.4 -> 平移 0.3/0.5
+  assert.ok(Math.abs(point.x - 0.3) < 1e-6);
+  assert.ok(Math.abs(point.y - 0.5) < 1e-6);
+  // 缩放在平移之前做：先加偏移再缩放会得到 0.25/0.45，必须能区分开
+  assert.ok(Math.abs(point.x - 0.25) > 1e-6);
+});
+
+test('minimap mask drops points outside the grey map silhouette', () => {  const meta = { callouts: [{ location: { x: 0, y: 0 } }, { location: { x: 1000, y: 1000 } }] };
   const matches = [{
     id: 'm1', map: '测试', subject: 'me',
     killEvents: [

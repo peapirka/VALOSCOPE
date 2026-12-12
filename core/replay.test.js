@@ -116,7 +116,7 @@ test('clutchProfile 识别 1v2 残局与下包守点判定', () => {
   const c = R.clutchProfile(replay);
   assert.equal(c.total, 1);
   const found = c.found[0];
-  assert.equal(found.enemies, 5, '四个队友阵亡、对手一个没死，应为 1v5');
+  assert.equal(found.enemies, 3, '对手表里只有 3 人，残局人数按 players 表推，不硬编码 5');
   assert.equal(found.planted, true);
   assert.ok(['good', 'warn', 'bad', 'muted'].includes(found.verdict.tone));
 });
@@ -165,3 +165,55 @@ function okFinite(n) {
   if (n === null) return;
   assert.ok(Number.isFinite(n), `期望有限数或 null，实际 ${n}: ${typeof n}`);
 }
+
+// ---------------------------------------------------------------------------
+// 急停：回放没有按键，只能从位置帧反推「开火瞬间人停没停」
+// ---------------------------------------------------------------------------
+test('急停判定：跨过开火点的位移算「带速度开火」，提前停住算「停稳」', () => {
+  const guid = 'a';
+  // 120ms 一帧。第 1 枪前 360ms 走一步就停（停稳）；第 2 枪那一步跨过开火点（没停）
+  const moves = [];
+  for (let t = 0; t <= 12000; t += 120) {
+    let x = 1000;
+    if (t >= 5640) x += 48 * Math.min(1, (t - 5640) / 120);                    // 第 1 枪 6000 前走一步，5760 停住
+    if (t >= 6000) x += 48 * Math.min(1, Math.max(0, (t - 6000) / 120));       // 第 2 枪这一步跨过 6060 的开火点
+    moves.push({ guid, t, x, y: 1000, z: 0, yaw: 0, pitch: 0 });
+  }
+  const replay = R.normalizeReplay({
+    meta: { source: 'file' },
+    players: [{ guid, name: '你', team: 'A', isSelf: true }],
+    rounds: [{ index: 0, side: 'attack', win: true, startMs: 0, endMs: 20000 }],
+    moves,
+    shots: [
+      { guid, t: 6000, x: 1048, y: 1000, yaw: 0, pitch: 0, hit: true, headshot: true },
+      { guid, t: 6060, x: 1060, y: 1000, yaw: 0, pitch: 0, hit: false, headshot: false },
+    ],
+  });
+  const cs = R.counterStrafeProfile(replay);
+  assert.equal(cs.available, true);
+  assert.equal(cs.samples.length, 2);
+  const [first, second] = cs.samples;
+  assert.equal(first.needStop, true, '开火前 500ms 内有位移，算需要停');
+  assert.equal(first.stopped, true, '开火瞬间已经不动了');
+  assert.ok(first.vShot <= R.STOP_SPEED, `残留速度应低于阈值，实际 ${first.vShot}`);
+  assert.equal(second.needStop, true);
+  assert.equal(second.stopped, false, '位移跨过开火点，应判为还在动');
+  assert.ok(second.vShot > R.STOP_SPEED, `残留速度应高于阈值，实际 ${second.vShot}`);
+  assert.equal(cs.needStop, 2);
+  assert.equal(cs.stopped, 1);
+  assert.equal(cs.moving, 1);
+  assert.equal(cs.successRate, 50);
+});
+
+test('没有位置帧时不给比例，也不编「0%」', () => {
+  const replay = R.normalizeReplay({
+    meta: { source: 'file' },
+    players: [{ guid: 'a', name: '你', isSelf: true }],
+    moves: [],
+    shots: [{ guid: 'a', t: 1000, hit: true }],
+  });
+  const cs = R.counterStrafeProfile(replay);
+  assert.equal(cs.available, false);
+  assert.equal(cs.successRate, null);
+  assert.equal(cs.total, 0);
+});

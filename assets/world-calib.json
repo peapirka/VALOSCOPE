@@ -1,0 +1,150 @@
+{
+ "note": "每张图的世界坐标→小地图变换，由官方 callouts 与小地图 alpha 拟合得出；运行时只读不算。",
+ "method": "official-scale → 8 rotations × translation grid → max callouts on walkable area",
+ "minRate": 0.85,
+ "maps": {
+  "7eaecc1b-4337-bbf6-6ab9-04b8f06b3319": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.3888,
+   "offsetY": 0.3803,
+   "calloutHit": 22,
+   "calloutTotal": 22,
+   "rate": 1.0,
+   "name": "亚海悬城"
+  },
+  "d960549e-485c-e861-8d71-aa9d1aed12a2": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.541,
+   "offsetY": 0.5284,
+   "calloutHit": 23,
+   "calloutTotal": 24,
+   "rate": 0.958,
+   "name": "霓虹町"
+  },
+  "b529448b-4d60-346e-e89e-00a4c527a405": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.7162,
+   "offsetY": 0.6973,
+   "calloutHit": 22,
+   "calloutTotal": 22,
+   "rate": 1.0,
+   "name": "裂变峡谷"
+  },
+  "2c9d57ec-4431-9c5e-2939-8f9ef6dd5cba": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.5559,
+   "offsetY": 0.5359,
+   "calloutHit": 24,
+   "calloutTotal": 24,
+   "rate": 1.0,
+   "name": "源工重镇"
+  },
+  "2fb9a4fd-47b8-4e7d-a969-74b4046ebd53": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.2878,
+   "offsetY": 0.2895,
+   "calloutHit": 20,
+   "calloutTotal": 23,
+   "rate": 0.87,
+   "name": "微风岛屿"
+  },
+  "224b0a95-48b9-f703-1bd8-67aca101a61f": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.0015,
+   "offsetY": -0.0002,
+   "calloutHit": 23,
+   "calloutTotal": 23,
+   "rate": 1.0,
+   "name": "幽邃地窟"
+  },
+  "2fe4ed3a-450a-948b-6d6b-e89a78e680a9": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.3917,
+   "offsetY": 0.3504,
+   "calloutHit": 26,
+   "calloutTotal": 28,
+   "rate": 0.929,
+   "name": "莲华古城"
+  },
+  "92584fbe-486a-b1b2-9faa-39b0f486b498": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.056,
+   "offsetY": -0.0173,
+   "calloutHit": 17,
+   "calloutTotal": 17,
+   "rate": 1.0,
+   "name": "日落之城"
+  },
+  "fd267378-4d1d-484f-ff52-77821ed10dc2": {
+   "orientation": "none",
+   "scaleX": 1.0,
+   "scaleY": 0.9,
+   "offsetX": -0.4146,
+   "offsetY": -0.3431,
+   "calloutHit": 23,
+   "calloutTotal": 26,
+   "rate": 0.885,
+   "name": "深海明珠"
+  },
+  "756da597-416b-c0f2-f47b-afbdf28670bc": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.0277,
+   "offsetY": 0.0143,
+   "calloutHit": 23,
+   "calloutTotal": 24,
+   "rate": 0.958,
+   "name": "天枢云阙"
+  },
+  "e2ad5c54-4114-a870-9641-8ea21279579a": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": -0.2351,
+   "offsetY": -0.2481,
+   "calloutHit": 24,
+   "calloutTotal": 25,
+   "rate": 0.96,
+   "name": "森寒冬港"
+  },
+  "1c18ab1f-420d-0d8b-71d0-77ad3c439115": {
+   "orientation": "antitranspose",
+   "scaleX": 1.1,
+   "scaleY": 0.9,
+   "offsetX": -0.0059,
+   "offsetY": 0.0949,
+   "calloutHit": 20,
+   "calloutTotal": 21,
+   "rate": 0.952,
+   "name": "盐海矿镇"
+  },
+  "2bee0dc9-4ffe-519b-1cbd-7fbe763a6047": {
+   "orientation": "antitranspose",
+   "scaleX": 1.0,
+   "scaleY": 1.0,
+   "offsetX": 0.7474,
+   "offsetY": 0.7257,
+   "calloutHit": 21,
+   "calloutTotal": 21,
+   "rate": 1.0,
+   "name": "隐世修所"
+  }
+ }
+}

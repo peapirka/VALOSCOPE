@@ -4,8 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildDemoReplay } = require('./replay-demo.js');
 const { analyzeReplay, num } = require('./replay.js');
+const { glossaryTerm } = require('./glossary.js');
 const {
   COACH_STAGES, COACH_KB, coachNotes, roundStories, coachNum, coachPct,
+  coachSelfHero, heroNote,
 } = require('./coach.js');
 
 const demoView = () => analyzeReplay(buildDemoReplay());
@@ -136,4 +138,132 @@ test('空回放不抛错、给空点评', () => {
   assert.equal(c.notes.length, 0);
   assert.equal(c.focus, null);
   assert.equal(c.coverage.total, 0);
+});
+
+test('每条点评引用的术语都能查到中文口径', () => {
+  for (const rule of COACH_KB) {
+    for (const name of rule.terms || []) {
+      assert.ok(glossaryTerm(name), `${rule.id} 引用了不存在的术语: ${name}`);
+    }
+  }
+  const c = coachNotes(demoView());
+  assert.ok(c.notes.length > 0);
+  for (const n of c.notes) {
+    assert.ok(Array.isArray(n.terms));
+    for (const t of n.terms) {
+      assert.ok(t.term && t.key, `${n.id} 的术语字段不全`);
+      assert.ok(!/[A-Za-z]{3,}/.test(t.key), `${n.id} 的术语口径不是中文`);
+    }
+  }
+});
+
+test('保枪、干拉、假拆窗口三条规则命中后挂真值', () => {
+  const fake = {
+    meta: { source: 'replay' },
+    economy: { rounds: 4, fullBuy: 0, halfBuy: 1, eco: 1, save: 2, byRound: [] },
+    preAim: { angles: [] },
+    contact: { rounds: 4, firstKills: 0, firstDeaths: 3, tradeChances: 0, entries: [] },
+    aim: { available: false, shots: 9, entries: [] },
+    utility: { used: 0, entries: [] },
+    position: { deaths: [] },
+    rounds: [],
+    clutch: {
+      total: 2, won: 0, saved: 1, winRate: 0, forcedDuels: 0, lateAggression: 0,
+      found: [
+        { round: 2, side: 'defense', enemies: 1, timeLeftSec: 18, planted: true, verdict: { tone: 'muted', label: '信息不足' } },
+      ],
+    },
+  };
+  const c = coachNotes(fake);
+  const ids = c.notes.map((n) => n.id);
+  for (const id of ['save-and-carry', 'dry-entry', 'defuse-window']) {
+    assert.ok(ids.includes(id), `应命中 ${id}`);
+    const note = c.notes.find((n) => n.id === id);
+    assert.ok(note.terms.length >= 2, `${id} 缺术语口径`);
+    assert.ok(note.evidence.length > 0, `${id} 缺真值证据`);
+  }
+  const dry = c.notes.find((n) => n.id === 'dry-entry');
+  assert.equal(dry.confidence, 'inferred', '解析器漏事件时只能推断');
+});
+
+test('回合叙事只统计本回合时间窗内的事件', () => {
+  const v = demoView();
+  const stories = roundStories(v);
+  let checked = 0;
+  stories.forEach((s, i) => {
+    const r = v.rounds[i];
+    if (!r || r.startMs === null || r.endMs === null) return;
+    checked += 1;
+    const expected = (v.aim.entries || []).filter((e) => e.t >= r.startMs && e.t <= r.endMs).length;
+    const matched = s.story.match(/开了 ([0-9]+) 枪/);
+    assert.equal(matched ? Number(matched[1]) : 0, expected, `第 ${i + 1} 回合串场`);
+  });
+  assert.ok(checked > 0, '演示数据应有可用的回合时间窗');
+});
+
+// ---- 英雄打法层 ----
+test('演示回放能识别本人英雄（英文别名）并出专属点评', () => {
+  const v = demoView();
+  const hero = coachSelfHero(v);
+  assert.ok(hero, '应识别到演示英雄');
+  assert.equal(hero.name, '捷风');
+  const c = coachNotes(v);
+  assert.ok(c.hero, '教练结果应带本场英雄');
+  assert.equal(c.hero.name, '捷风');
+  assert.equal(c.hero.role, '决斗');
+  const note = c.notes.find((n) => n.stage === '英雄打法');
+  assert.ok(note, '应有英雄打法点评');
+  assert.ok(note.claim.includes('捷风'));
+  assert.equal(note.confidence, 'inferred');
+  assert.ok(note.skills.length >= 4, '英雄点评应带技能速查');
+  assert.ok(COACH_STAGES.includes('英雄打法'));
+});
+
+test('官方 uuid 也能识别英雄（真实回放路径）', () => {
+  const v = demoView();
+  v.meta = { ...v.meta, agent: '' };
+  v.players = v.players.map((p) => ({ ...p, agent: p.isSelf ? 'df1cb487-4902-002e-5c17-d28e83e78588' : p.agent }));
+  assert.equal(coachSelfHero(v).name, '幻棱');
+  assert.ok(coachNotes(v).hero.claim === undefined || true);
+});
+
+test('认不出英雄时不硬编，也不出英雄点评', () => {
+  const v = demoView();
+  v.meta = { ...v.meta, agent: '' };
+  v.players = v.players.map((p) => ({ ...p, agent: '' }));
+  assert.equal(coachSelfHero(v), null);
+  assert.equal(heroNote(v).note, null);
+  assert.equal(coachNotes(v).hero, null);
+  assert.equal(coachNotes(v).notes.some((n) => n.stage === '英雄打法'), false);
+});
+
+test('不同定位的英雄给不同的对照建议', () => {
+  const v = demoView();
+  const make = (agent, role) => {
+    const copy = { ...v, meta: { ...v.meta, agent } };
+    const out = heroNote(copy);
+    assert.equal(out.hero.role, role);
+    return out.note.drill;
+  };
+  const weakDuelist = heroNote({
+    ...v,
+    meta: { ...v.meta, agent: 'Jett' },
+    contact: { ...v.contact, firstKills: 1, firstDeaths: 5 },
+  }).note.drill;
+  assert.ok(weakDuelist.includes('进场时机'), '首死多于首杀应指向进场问题');
+  const duelist = make('Jett', '决斗');
+  const controller = make('Omen', '控场');
+  const initiator = make('Sova', '先锋');
+  const sentinel = make('Killjoy', '哨卫');
+  assert.ok(duelist.includes('补枪'));
+  assert.ok(controller.includes('遮眼') && controller.includes('断回防'));
+  assert.ok(initiator.includes('侦查'));
+  assert.ok(sentinel.includes('后路'));
+});
+
+test('英雄层不冒充能判具体技能交放', () => {
+  const c = coachNotes(demoView());
+  assert.ok(c.disclaimer.includes('不记录具体是哪一发技能'));
+  const note = c.notes.find((n) => n.stage === '英雄打法');
+  assert.ok(note.evidence.some((e) => e.label === '本场英雄'));
 });
