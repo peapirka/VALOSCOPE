@@ -205,6 +205,13 @@ function replayVitals(replay, info) {
     kills: (r.kills || []).length,
     rounds: (r.rounds || []).length,
     bounds: span && Number.isFinite(span.minX) ? span : null,
+    // 回合边界：相位结束事件还原出来的「买枪 / 战斗 / 结算」窗口。
+    // 这条不依赖击杀，所以在枪法指标还空着的时候，回合数与战斗时长已经是真的。
+    roundWindows: (r.roundWindows || []).length,
+    combatMs: (r.roundWindows || []).reduce((sum, w) => (
+      w.combatStartMs !== null && w.combatEndMs !== null ? sum + Math.max(0, w.combatEndMs - w.combatStartMs) : sum
+    ), 0),
+    halftimeMs: info?.halftimeMs ?? null,
   };
 }
 

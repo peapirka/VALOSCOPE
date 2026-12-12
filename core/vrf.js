@@ -16,6 +16,10 @@ const KNOWN_MAX_VERSION = 14; // 解析器声明覆盖到的大版本；超出�
 let CN_TRANSFORM = null;
 try { CN_TRANSFORM = require('./vrf-transform-cn.js'); } catch (_) { CN_TRANSFORM = null; }
 
+// 回合边界还原（纯函数）。输入事件的位布局没解出来，但「哪段时间在打」
+// 不用输入事件也能拿准 —— 相位结束事件本身就带帧时间。
+const { deriveRounds } = require('./replay-rounds.js');
+
 
 let parserPromise = null;
 function loadParser() {
@@ -43,6 +47,35 @@ function normPitchDeg(deg) {
   let d = ((n % 360) + 360) % 360;
   if (d > 180) d -= 360;
   return d;
+}
+
+/**
+ * 把解析库的对象转成纯数据，供诊断脚本打印。
+ * 库对象带原型与循环引用，直接 JSON.stringify 会炸；这里限深、去环、丢函数。
+ */
+function plainCopy(value, depth = 4, seen = new Set()) {
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === 'number' || t === 'boolean' || t === 'string') return value;
+  if (t === 'function') return undefined;
+  if (t === 'bigint') return String(value);
+  if (typeof value !== 'object') return String(value);
+  if (seen.has(value)) return '[circular]';
+  if (depth <= 0) return '[deep]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.slice(0, 64).map((x) => {
+      const p = plainCopy(x, depth - 1, seen);
+      return p === undefined ? null : p;
+    });
+  }
+  const out = {};
+  for (const k of Object.keys(value)) {
+    if (k.startsWith('_')) continue;
+    const p = plainCopy(value[k], depth - 1, seen);
+    if (p !== undefined) out[k] = p;
+  }
+  return out;
 }
 
 /**
@@ -87,6 +120,9 @@ function readPlayerLoadouts(header) {
  */
 async function parseVrf(bytes, options = {}) {
   const debug = Boolean(options && options.debug);
+  // 诊断用：指定几个导出类型，把它们每一条都按时间顺序留下来。
+  // 查「回合边界/伤害/购买有没有独立来源」时必须看全量事件，只看首条样本看不出来。
+  const keepTypes = Array.isArray(options && options.keepTypes) ? options.keepTypes.map(String) : null;
   if (!bytes || bytes.length < 64) return { ok: false, error: '回放文件为空或过小，不是有效的 .vrf。' };
   let mod;
   try {
@@ -127,6 +163,11 @@ async function parseVrf(bytes, options = {}) {
         // 版本一变，判断「哪个字段没解出来」全靠这张表，不然只能盲猜。
         this.out.typeCounts = Object.create(null);
         this.out.typeSamples = Object.create(null);
+        // keepTypes 指定的类型会逐条留在这里
+        this.out.typeEvents = [];
+        // 回合边界：ClientGamePhaseEnded 每报一次「某个相位结束」，整场比赛就是一个
+        // 稳定的 2→3→4→5→2 循环。回合数、买枪/战斗/结算窗口全靠它，不依赖输入事件。
+        this.out.phases = [];
         this._guidPlayers = new Map();
         this._playerStateGuid = new Map();
         // 角色的「槽位顺序」：RemoteCharacterUpdates 数组里的出现次序是稳定的，
@@ -152,6 +193,25 @@ async function parseVrf(bytes, options = {}) {
             };
           } catch (_) { /* 取样失败不影响解析 */ }
         }
+        // 指定的类型逐条留存（带帧时间），供诊断脚本还原事件序列
+        if (keepTypes && keepTypes.indexOf(type) >= 0) {
+          try {
+            this.out.typeEvents.push({
+              type,
+              ch: channelIndex,
+              t: Number(this.currentFrameTimeSeconds) || 0,
+              data: plainCopy(fields, 4),
+            });
+          } catch (_) { /* 单条留存失败不影响解析 */ }
+        }
+
+        // 回合边界
+        if (type === 'ClientGamePhaseEnded') {
+          const phase = numOrNull(fields.OldPhase);
+          if (phase !== null) {
+            this.out.phases.push({ t: Number(this.currentFrameTimeSeconds) || 0, phase });
+          }
+        }
 
         // 移动：含视角
         if (type === 'ReplaysClientReceiveRemoteCharacterUpdatesSingleArrayNoAutonomous') {
@@ -171,6 +231,9 @@ async function parseVrf(bytes, options = {}) {
               if (t === null) continue;
               this.out.moves.push({
                 guid: guidStr, t,
+                // 绝对帧时间（秒）。m.Timestamp 是每个角色各自自增的序号，不是毫秒，
+                // 拿它没法跟回合边界对齐；这一层帧时间才是全场统一的时钟。
+                ft: Number(this.currentFrameTimeSeconds) || 0,
                 x: pos.X, y: pos.Y, z: pos.Z ?? null,
                 yaw: degToRad(m.Yaw),
                 // Pitch 是 0..360 编码，必须归一化到 -180..180，否则「低头」会被当成「抬头 350°」
@@ -301,6 +364,15 @@ async function parseVrf(bytes, options = {}) {
       ? tsRaw.toISOString()
       : String(tsRaw || '');
 
+    const derived = deriveRounds(reader.out.phases);
+    const roundWindows = derived.rounds.map((r) => ({
+      index: r.index,
+      startMs: Math.round(r.startSec * 1000),
+      combatStartMs: Math.round(r.combatStartSec * 1000),
+      combatEndMs: Math.round(r.combatEndSec * 1000),
+      endMs: Math.round(r.endSec * 1000),
+    }));
+
     const replay = {
       meta: {
         source: 'file',
@@ -315,7 +387,10 @@ async function parseVrf(bytes, options = {}) {
       slots,
       players,
       selfGuid: '',
+      // rounds 是「逐回合击杀复盘」用的，需要击杀事件，目前仍为空。
+      // roundWindows 是纯边界（买枪/战斗/结算窗口），不需要击杀，单独放。
       rounds: [],
+      roundWindows,
       moves: reader.out.moves,
       shots: reader.out.shots,
       kills: reader.out.kills,
@@ -377,10 +452,15 @@ async function parseVrf(bytes, options = {}) {
         players: players.length,
         slots: slots.length,
         teams: teamLists.length,
+        rounds: roundWindows.length,
+        halftimeMs: derived.halftimeMs === null ? null : Math.round(derived.halftimeMs * 1000),
         mapId,
         timestamp,
         warnings,
       },
+      // 诊断用：成功时也给一份导出统计。位置解出来了不代表别的层解出来了，
+      // 查「回合/击杀/经济有没有独立来源」时就得看这张表。
+      debug: debug ? { typeCounts: reader.out.typeCounts, typeSamples: reader.out.typeSamples, typeEvents: reader.out.typeEvents } : undefined,
     };
   } catch (error) {
     return {

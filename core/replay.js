@@ -123,6 +123,9 @@ function normalizeReplay(raw = {}) {
     .map((m) => ({
       guid: guidStr(m.guid),
       t: num(m.t ?? m.timestamp),
+      // ft = 全场统一的绝对帧时间（秒）。m.t 是每个角色各自自增的序号，
+      // 只能用来排先后，对不上回合；ft 才能和回合窗口比。
+      ft: num(m.ft),
       x: num(m.x), y: num(m.y), z: num(m.z),
       yaw: num(m.yaw), pitch: num(m.pitch),
     }))
@@ -204,6 +207,18 @@ function normalizeReplay(raw = {}) {
       agent: String(s.agent || ''),
       team: String(s.team || ''),
     })),
+    // 回合边界（买枪/战斗/结算窗口）。这条不依赖击杀事件，是回放里唯一
+    // 能拿准的「哪段时间在打」，逐回合击杀复盘（rounds）仍需要击杀才能填。
+    roundWindows: (Array.isArray(raw.roundWindows) ? raw.roundWindows : [])
+      .map((w, i) => ({
+        index: num(w.index) ?? i + 1,
+        startMs: num(w.startMs),
+        combatStartMs: num(w.combatStartMs),
+        combatEndMs: num(w.combatEndMs),
+        endMs: num(w.endMs),
+      }))
+      .filter((w) => w.startMs !== null && w.combatEndMs !== null)
+      .sort((a, b) => a.index - b.index),
     rounds, moves, shots, kills, damage, abilities, economy, bomb,
   };
 }
@@ -791,26 +806,47 @@ function utilityProfile(replay) {
 
 // ---------- 7. 站位热力 / 死亡点 ----------
 
+function gridCells(list, gridSize, top) {
+  const heat = new Map();
+  for (const m of list) {
+    const key = `${Math.round(m.x / gridSize)}:${Math.round(m.y / gridSize)}`;
+    heat.set(key, (heat.get(key) || 0) + 1);
+  }
+  const max = Math.max(1, ...heat.values());
+  return [...heat.entries()].map(([key, count]) => {
+    const [gx, gy] = key.split(':').map(Number);
+    return { x: gx * gridSize, y: gy * gridSize, count, level: roundN(count / max, 3) };
+  }).sort((a, b) => b.count - a.count).slice(0, top);
+}
+
 function positionProfile(replay) {
   const self = replay.selfGuid;
   const byGuid = movesByGuid(replay);
   const mine = byGuid.get(self) || [];
   const valid = mine.filter((m) => m.x !== null && m.y !== null);
   const gridSize = 800;
-  const heat = new Map();
-  for (const m of valid) {
-    const key = `${Math.round(m.x / gridSize)}:${Math.round(m.y / gridSize)}`;
-    heat.set(key, (heat.get(key) || 0) + 1);
-  }
-  const max = Math.max(1, ...heat.values());
-  const cells = [...heat.entries()].map(([key, count]) => {
-    const [gx, gy] = key.split(':').map(Number);
-    return { x: gx * gridSize, y: gy * gridSize, count, level: roundN(count / max, 3) };
-  }).sort((a, b) => b.count - a.count);
+  const cells = gridCells(valid, gridSize, 40);
+
+  // 只看战斗阶段：买枪阶段跑位会把热力图糊成一条「从出生点出发的线」，
+  // 把出枪、架点这些真正关心的站位盖掉。这里用绝对帧时间对回合窗口切一刀，
+  // 没有回合窗口或帧时间的文件就不给这条，界面也不会假装有。
+  const windows = Array.isArray(replay.roundWindows) ? replay.roundWindows : [];
+  // 这个模块是双环境的（主进程 require、渲染层 <script> 都可能加载），
+  // 不能在这里 require 回合模块，判断就地写死成同一口径。
+  const inCombatWindow = (sec) => windows.some((w) =>
+    w.combatStartMs !== null && w.combatEndMs !== null
+    && sec >= w.combatStartMs / 1000 && sec <= w.combatEndMs / 1000);
+  const timed = windows.length ? valid.filter((m) => m.ft !== null) : [];
+  const combat = timed.filter((m) => inCombatWindow(m.ft));
+  const combatCells = combat.length ? gridCells(combat, gridSize, 40) : [];
 
   const deaths = replay.kills.filter((k) => k.victim === self)
     .map((k) => ({ t: k.t, x: num(k.deathX) ?? k.x, y: num(k.deathY) ?? k.y, killer: k.killer, weapon: k.weapon }));
-  return { samples: valid.length, cells: cells.slice(0, 40), deaths, gridSize };
+  return {
+    samples: valid.length, cells, deaths, gridSize,
+    combatSamples: combat.length, combatCells,
+    combatRounds: windows.length,
+  };
 }
 
 // ---------- 8. 回合时间线（带决策标签） ----------

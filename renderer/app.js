@@ -3053,7 +3053,8 @@ function renderReplayVitals(r) {
   const flag = $('#replayVitalsFlag');
   if (flag) {
     const ok = v.moves > 0;
-    flag.textContent = ok ? '位置与视角已解出' : '未解出位置';
+    const withRounds = Number(v.roundWindows || 0) > 0;
+    flag.textContent = !ok ? '未解出位置' : (withRounds ? '位置、视角与回合已解出' : '位置与视角已解出');
     flag.dataset.mode = ok ? 'ok' : 'bad';
   }
   const meta = $('#replayVitalsMeta');
@@ -3067,6 +3068,13 @@ function renderReplayVitals(r) {
     if (v.timestamp) bits.push(`<span><b>录制于</b> ${esc(String(v.timestamp).replace('T', ' ').slice(0, 19))}</span>`);
     bits.push(`<span><b>位置帧</b> ${Number(v.moves || 0).toLocaleString()}</span>`);
     bits.push(`<span><b>带视角</b> ${Number(v.withView || 0).toLocaleString()}</span>`);
+    // 回合边界是从相位结束事件还原的，不依赖击杀，所以这一格是真数
+    if (Number(v.roundWindows || 0) > 0) {
+      bits.push(`<span><b>回合</b> ${Number(v.roundWindows)}</span>`);
+      if (Number(v.combatMs || 0) > 0) {
+        bits.push(`<span><b>战斗时段</b> ${(Number(v.combatMs) / 60000).toFixed(1)} 分</span>`);
+      }
+    }
     meta.innerHTML = bits.join('');
   }
   const slotsBox = $('#replayVitalsSlots');
@@ -3080,9 +3088,11 @@ function renderReplayVitals(r) {
   const note = $('#replayVitalsNote');
   if (note) {
     const noShots = !v.shots;
-    const noRounds = !v.rounds;
-    if (noShots && noRounds) {
-      note.textContent = '这份回放只解出了位置与视角：开火、击杀、回合这几层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。';
+    const hasWindows = Number(v.roundWindows || 0) > 0;
+    if (noShots && hasWindows) {
+      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界已经解出来（买枪 / 战斗 / 结算窗口都是真的）；开火与击杀这两层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。`;
+    } else if (noShots) {
+      note.textContent = '这份回放只解出了位置与视角：开火、击杀这两层还没解出来，所以头线率、预瞄偏差、拉枪、补枪、残局这些枪法指标暂时不显示，也不拿估算值凑数。';
     } else {
       note.textContent = '位置与视角已解出，其余数据按实际解出的部分显示。';
     }
@@ -3094,7 +3104,12 @@ function renderReplayHeat(r) {
   const box = $('#replayHeat');
   const host = $('#replayHeatCanvas');
   if (!box || !host) return;
-  const cells = (r.view && r.view.position && r.view.position.cells) || [];
+  const allCells = (r.view && r.view.position && r.view.position.cells) || [];
+  const combatCells = (r.view && r.view.position && r.view.position.combatCells) || [];
+  // 有回合窗口就用「只看战斗阶段」那份：买枪阶段跑位会把图糊成一条从出生点
+  // 出发的线，把架点、出枪这些真正关心的站位盖掉。没有窗口才退回整场。
+  const useCombat = combatCells.length > 0;
+  const cells = useCombat ? combatCells : allCells;
   const b = r.vitals && r.vitals.bounds;
   if (!cells.length || !b) { box.hidden = true; return; }
   box.hidden = false;
@@ -3130,9 +3145,12 @@ function renderReplayHeat(r) {
   const baseImg = base
     ? `<img class="replay-heat-base" src="${esc(base)}" alt="${esc(r.vitals.mapName || '')}" />`
     : '';
+  const pos = (r.view && r.view.position) || {};
+  const sampleCount = Number(useCombat ? pos.combatSamples || 0 : pos.samples || 0).toLocaleString();
+  const scope = useCombat ? `战斗阶段 · ${Number(pos.combatRounds || 0)} 个回合` : '整场（含买枪跑位）';
   const note = useMap
-    ? `${esc(r.vitals.mapName || '地图')} · ${Number((r.view.position && r.view.position.samples) || 0).toLocaleString()} 个位置采样 · ${placed.length} 个停留区`
-    : `未找到这张图的小地图标定 · ${Number((r.view.position && r.view.position.samples) || 0).toLocaleString()} 个位置采样 · ${placed.length} 个停留区`;
+    ? `${esc(r.vitals.mapName || '地图')} · ${scope} · ${sampleCount} 个位置采样 · ${placed.length} 个停留区`
+    : `未找到这张图的小地图标定 · ${scope} · ${sampleCount} 个位置采样 · ${placed.length} 个停留区`;
   host.innerHTML = `${baseImg}<svg viewBox="0 0 100 100" preserveAspectRatio="none" class="replay-heat-svg${useMap ? ' on-map' : ''}">${placed.join('')}</svg>
     <span class="replay-heat-legend">${note}</span>`;
 }
