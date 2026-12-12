@@ -146,6 +146,7 @@ let MAPS_BY_CODE = null;
 // 几何口径：回放没有逐发子弹/命中事件时，用位置与视角把阵亡、交火窗口算出来。
 // 只在主进程做（要 require），结果挂在 replay.geo 上，渲染层只读。
 const GEO = require('./core/replay-geo.js');
+const JOIN = require('./core/replay-join.js');
 function attachGeo(replay) {
   if (!replay || replay.geo || !replay.selfGuid) return replay;
   if ((replay.shots || []).length) return replay; // 有逐发事件就不用替代口径
@@ -154,6 +155,24 @@ function attachGeo(replay) {
   } catch (error) {
     replay.geo = { ok: false, reason: String(error && error.message ? error.message : error) };
   }
+  return replay;
+}
+
+// 战绩对齐：回放解不出击杀归属，但同一局在官方战绩里有每回合胜负/攻防/击杀。
+// 认局靠「本人每回合是否阵亡」的指纹，只有唯一命中才接；对不上就明确说没对上。
+function attachJoin(replay) {
+  if (!replay || replay.join || !replay.geo || !replay.geo.ok) return replay;
+  if ((replay.shots || []).length) return replay;
+  const matches = store && store.data ? store.data.matches : null;
+  if (!Array.isArray(matches) || !matches.length) {
+    replay.joinMiss = { reason: 'no-data', candidates: 0 };
+    return replay;
+  }
+  const row = mapAssetForCode(replay.meta && replay.meta.mapId);
+  const mapName = row && row.displayName ? row.displayName : '';
+  const res = JOIN.buildJoin(replay, matches, mapName);
+  if (res.ok) replay.join = res;
+  else replay.joinMiss = res;
   return replay;
 }
 
@@ -2120,6 +2139,7 @@ function registerIpc() {
     const replay = buildDemoReplay();
     const R = require('./core/replay');
     attachGeo(replay);
+    attachJoin(replay);
     const analysis = R.analyzeReplay(replay);
     return { ok: true, demo: true, analysis, raw: replay };
   });
@@ -2241,6 +2261,7 @@ function registerIpc() {
       };
     }
     attachGeo(replay);
+    attachJoin(replay);
     const analysis = R.analyzeReplay(replay);
     return {
       ok: true,
@@ -2273,8 +2294,12 @@ function registerIpc() {
       reason: '你手动指定的视角',
     };
     replay.meta.agent = target.agentLabel || '';
+    // 换人＝换指纹：上一份对齐结果必须丢掉重算，否则会用旧身份的战绩。
+    delete replay.join;
+    delete replay.joinMiss;
     const R = require('./core/replay');
     attachGeo(replay);
+    attachJoin(replay);
     const analysis = R.analyzeReplay(replay);
     return {
       ok: true,

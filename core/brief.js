@@ -740,22 +740,28 @@ function buildMetrics(v, base, recs, score) {
   // 本人首杀
   // 首杀：交火口径下只知道「谁先倒」，不知道是谁开的枪，
   // 所以只能说「我方首杀回合」，不能说「本人首杀」——这一句错了整页都在骗人。
-  const selfFirstKills = recs.filter((r) => r.firstIsOurs).length;
+  // 对上官方战绩时，「本人首杀」有真值；没对上就只到队伍这一级（位置流反推）。
+  const joinedFirstKills = v.join && v.join.ok && v.join.stats ? brNum(v.join.stats.firstKills) : null;
+  const selfFirstKills = joinedFirstKills !== null ? joinedFirstKills : recs.filter((r) => r.firstIsOurs).length;
   push({
-    key: 'firstKills', label: geo ? '我方首杀回合' : '本人首杀', value: rounds ? selfFirstKills : null, unit: '次', decimals: 0,
-    definition: geo
-      ? '算法：该回合第一个阵亡的人属于敌方 → 记「我方先拿到人数优势」。回放没有击杀归属，所以只到队伍这一级，不归到个人。数据源：contact.entries[].firstIsOurs（交火口径）。'
-      : '算法：本局第一个击杀由我方完成的回合数；有 isSelf 标记时只算本人拿的。数据源：contact.entries[].firstIsOurs。',
+    key: 'firstKills', label: joinedFirstKills !== null ? '本人首杀' : (geo ? '我方首杀回合' : '本人首杀'), value: rounds ? selfFirstKills : null, unit: '次', decimals: 0,
+    definition: joinedFirstKills !== null
+      ? '算法：官方战绩里本局由本人完成的首杀次数。数据源：join.stats.firstKills（已与回放对齐的那一场）。'
+      : (geo
+        ? '算法：该回合第一个阵亡的人属于敌方 → 记「我方先拿到人数优势」。回放没有击杀归属，所以只到队伍这一级，不归到个人。数据源：contact.entries[].firstIsOurs（交火口径）。'
+        : '算法：本局第一个击杀由我方完成的回合数；有 isSelf 标记时只算本人拿的。数据源：contact.entries[].firstIsOurs。'),
     plain: '谁先帮队伍拿到人数优势。',
     baseline: brNum(base && base.firstKills),
-    cause: geo
+    cause: joinedFirstKills !== null
+      ? (joinedFirstKills === 0 ? '官方战绩里这局本人一次首杀都没有，第一接触都不是你开的' : `官方战绩里这局你拿了 ${joinedFirstKills} 次首杀`)
+      : (geo
       ? (selfFirstKills === 0 ? '一局下来没有一回合是敌方先倒，第一接触全被对面拿走' : `${rounds} 回合里 ${selfFirstKills} 回合是敌方先倒（队伍层面，不归到个人）`)
       : (selfFirstKills === 0
         ? '这局没抢到首杀，第一接触基本都是对面先手'
         : (selfFirstKills >= 3 && selfFirstKills >= (fk || 0)
           ? `队伍 ${fk ?? 0} 次首杀里 ${selfFirstKills} 次是你拿的：第一枪靠你开，代价是没人替你补第二枪`
-          : `队伍 ${fk ?? 0} 次首杀，你占 ${selfFirstKills} 次`)),
-    note: geo ? `${selfFirstKills} / ${rounds} 回合` : `队伍首杀 ${fk ?? 0} 次`,
+          : `队伍 ${fk ?? 0} 次首杀，你占 ${selfFirstKills} 次`))),
+    note: joinedFirstKills !== null ? '官方战绩真值' : (geo ? `${selfFirstKills} / ${rounds} 回合` : `队伍首杀 ${fk ?? 0} 次`),
     anchors: recs.filter((r) => r.firstIsOurs).slice(0, 3).map((r) => mkAnchor(r, r.firstT)),
   });
 
@@ -826,7 +832,7 @@ function buildMetrics(v, base, recs, score) {
   // 残局胜率
   push({
     key: 'clutchWin', label: '残局胜率', value: brNum(cl.winRate), unit: '%', decimals: 0,
-    definition: '算法：我方只剩本人、对手 ≥2 人的回合中赢下的比例；队伍人数按回放 players 表推，不写死 5v5。数据源：clutch.winRate。',
+    definition: '算法：本队只剩一个人、对面还有 ≥1 人的回合中赢下的比例；人数由阵亡时序推、胜负取官方战绩，不写死 5v5。数据源：clutch.winRate。',
     plain: '一个人扛住的比例。',
     baseline: null,
     cause: brNum(cl.total) ? `${cl.won ?? 0}/${cl.total} 局` : null,
@@ -834,13 +840,16 @@ function buildMetrics(v, base, recs, score) {
   });
 
   // 低期望强开
-  const forcedList = (cl.found || []).filter((f) => f.earlyFire && !f.planted && brNum(f.enemies) >= 3);
+  // 「低期望强开」要开火时刻与下包状态；这两个字段来自逐发事件，几何口径没有。
+  // 缺字段时给 null，绝不因为「筛不出东西」就报 0 次。
+  const hasForcedFields = (cl.found || []).some((f) => f.earlyFire !== undefined && f.planted !== undefined);
+  const forcedList = hasForcedFields ? (cl.found || []).filter((f) => f.earlyFire && !f.planted && brNum(f.enemies) >= 3) : [];
   push({
-    key: 'clutchForced', label: '低期望强开', value: brNum(cl.total) ? forcedList.length : null, unit: '次', decimals: 0,
+    key: 'clutchForced', label: '低期望强开', value: hasForcedFields && brNum(cl.total) ? forcedList.length : null, unit: '次', decimals: 0,
     definition: `算法：残局开始 ${CAL.clutchEarlyMs}ms 内主动开火、包未下、人数 1v3 以上的次数。数据源：clutch.found[]。`,
     plain: '人数不够还先冲出去找人。',
     baseline: null,
-    cause: forcedList.length ? '牌面最差的时候主动开战' : '没有在劣势牌面硬开',
+    cause: !hasForcedFields ? '要开火时刻与下包状态才能判，这一局没有逐发事件' : (forcedList.length ? '牌面最差的时候主动开战' : '没有在劣势牌面硬开'),
     anchors: forcedList.slice(0, 3).map((f) => mkAnchor(roundOf(recs, f.round), f.startT)).filter(Boolean),
   });
 
@@ -1162,7 +1171,10 @@ function sideReview(v, recs) {
     if (rounds < 3) return { side, status: 'thin', rounds, wins, stats, issue: null, evidence: [], goal: null };
 
     let issue = null;
-    if (side === 'attack' && plants === 0 && rounds >= 3) {
+    // 「没下包」只有在真的解出了下包事件时才成立。几何口径下没有炸弹事件，
+    // plants 恒为 0，直接据此判「一次没下包」就是拿缺数据编结论，必须挡住。
+    const plantKnown = !(v.samples && v.samples.plantKnown === false);
+    if (side === 'attack' && plantKnown && plants === 0 && rounds >= 3) {
       issue = {
         id: 'no-plant',
         title: '进攻一次没下包',
@@ -1319,37 +1331,49 @@ function buildClutches(v, recs) {
   return (((v.clutch || {}).found) || []).map((f) => {
     const rec = roundOf(recs, f.round) || null;
     const enemies = Array.isArray(f.enemySeen) ? f.enemySeen : [];
-    const verdict = f.verdict || { tone: 'muted', label: '信息不足' };
+    // 几何口径下只解出「本队什么时候只剩一个人」与胜负，没有开火时刻、包状态与敌方位置。
+    // 这种卡片只记结果，不判决策——否则就是拿空字段编故事。
+    const geoOnly = f.geo === true;
+    const verdict = geoOnly
+      ? { tone: 'muted', label: '结果来自官方战绩' }
+      : (f.verdict || { tone: 'muted', label: '信息不足' });
     const right = [];
     const wrong = [];
 
-    if (f.planted && !f.earlyFire) right.push('包已下，没急着找人，让对手来摸点');
-    if (f.survived && !f.win) right.push('局面判死后保住枪，下回合有装备');
-    if (brNum(f.movedAfterKill) !== null && brNum(f.movedAfterKill) > 5) right.push(`打完第一个换位 ${brRound(f.movedAfterKill)} 米`);
-    if (f.win) right.push('按当时的牌面把回合拿下来了');
-    if (!right.length) right.push('没有可从事件流确认的正确决策');
+    if (geoOnly) {
+      // 不在这一层给「做对/做错」：判决策要的事件流没有
+    } else {
+      if (f.planted && !f.earlyFire) right.push('包已下，没急着找人，让对手来摸点');
+      if (f.survived && !f.win) right.push('局面判死后保住枪，下回合有装备');
+      if (brNum(f.movedAfterKill) !== null && brNum(f.movedAfterKill) > 5) right.push(`打完第一个换位 ${brRound(f.movedAfterKill)} 米`);
+      if (f.win) right.push('按当时的牌面把回合拿下来了');
+      if (!right.length) right.push('没有可从事件流确认的正确决策');
 
-    if (f.earlyFire && !f.planted && brNum(f.enemies) >= 3) wrong.push(`包没下、1v${f.enemies}，残局开始就主动找人`);
-    if (brNum(f.firstFireDelayMs) !== null && brNum(f.timeLeftSec) !== null
-      && (f.timeLeftSec - f.firstFireDelayMs / 1000) <= 15) wrong.push(`剩 ${brRound(f.timeLeftSec - f.firstFireDelayMs / 1000)} 秒才第一次开火`);
-    if (brNum(f.movedAfterKill) !== null && brNum(f.movedAfterKill) <= 1 && f.kills >= 1 && !f.win) wrong.push('击杀后原地不动，没换位');
-    if (f.firstFireT === null && !f.win) wrong.push('整局没有开火记录，主动权完全交出去');
-    if (!wrong.length) wrong.push('没有能从事件流确认的失误');
+      if (f.earlyFire && !f.planted && brNum(f.enemies) >= 3) wrong.push(`包没下、1v${f.enemies}，残局开始就主动找人`);
+      if (brNum(f.firstFireDelayMs) !== null && brNum(f.timeLeftSec) !== null
+        && (f.timeLeftSec - f.firstFireDelayMs / 1000) <= 15) wrong.push(`剩 ${brRound(f.timeLeftSec - f.firstFireDelayMs / 1000)} 秒才第一次开火`);
+      if (brNum(f.movedAfterKill) !== null && brNum(f.movedAfterKill) <= 1 && f.kills >= 1 && !f.win) wrong.push('击杀后原地不动，没换位');
+      if (f.firstFireT === null && !f.win) wrong.push('整局没有开火记录，主动权完全交出去');
+      if (!wrong.length) wrong.push('没有能从事件流确认的失误');
+    }
 
-    const decision = f.firstFireT === null
-      ? '残局开始后没有开火记录，靠架点或直接放弃'
-      : `残局开始 ${brRound((f.firstFireDelayMs ?? 0) / 1000)} 秒后第一次开火，剩 ${brRound(f.timeLeftSec)} 秒`;
+    const decision = geoOnly
+      ? '这一幕只记结果：人数由阵亡时序推，胜负取官方战绩。逐发开火、走位与包状态回放里没有，所以不判决策。'
+      : (f.firstFireT === null
+        ? '残局开始后没有开火记录，靠架点或直接放弃'
+        : `残局开始 ${brRound((f.firstFireDelayMs ?? 0) / 1000)} 秒后第一次开火，剩 ${brRound(f.timeLeftSec)} 秒`);
 
     return {
       id: `C${f.round + 1}`,
       round: f.round + 1,
       index: f.round,
       side: f.side,
+      geoOnly,
       enemies: f.enemies,
-      timeLeftSec: brNum(f.timeLeftSec),
-      planted: Boolean(f.planted),
+      timeLeftSec: geoOnly ? null : brNum(f.timeLeftSec),
+      planted: geoOnly ? null : Boolean(f.planted),
       win: Boolean(f.win),
-      survived: Boolean(f.survived),
+      survived: geoOnly ? f.selfAlive === true : Boolean(f.survived),
       verdict,
       enemySeen: enemies,
       enemyNote: enemies.length ? '' : '待核对：这份回放没有对手的位置帧',

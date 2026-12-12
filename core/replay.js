@@ -224,6 +224,9 @@ function normalizeReplay(raw = {}) {
     // 必须透传，否则 normalizeReplay 一洗就没了，分析又会退回空表。
     geo: raw.geo && raw.geo.ok ? raw.geo : null,
     roundWindows: Array.isArray(raw.roundWindows) ? raw.roundWindows : [],
+    // 与官方战绩对齐后的真值（core/replay-join.js）。有它才谈得上回合胜负、
+    // 攻防归属、K/D、爆头率、ADR；没有就不给，绝不按「最近一场」猜。
+    join: raw.join && raw.join.ok ? raw.join : null,
   };
 }
 
@@ -1115,13 +1118,28 @@ function aimProfileGeo(geo) {
 }
 
 /** 阵亡/存活 → 与 contactProfile 同构的对象（首死率可算，补枪不可算）。 */
-function contactProfileGeo(geo) {
+/** 对齐后的逐回合真值，按 0 基回合号索引。没有对齐就返回空表。 */
+function joinRoundsByIndex(join) {
+  const map = new Map();
+  for (const r of (join && join.rounds) || []) {
+    const idx = num(r.index);
+    if (idx !== null) map.set(idx, r);
+  }
+  return map;
+}
+
+function contactProfileGeo(geo, join) {
   const s = (geo && geo.survival) || {};
   const byRound = Array.isArray(s.byRound) ? s.byRound : [];
-  const entries = byRound.map((r) => ({
-    round: r.round + 1, index: r.round, side: null, win: null,
+  const jr = joinRoundsByIndex(join);
+  const entries = byRound.map((r) => {
+    const off = jr.get(r.round) || null;
+    return {
+    round: r.round + 1, index: r.round, side: off ? (off.attack ? 'attack' : 'defense') : null,
+    win: off ? off.win === true : null,
     startMs: r.startMs, endMs: r.endMs,
     kills: (r.ourDeaths || 0) + (r.theirDeaths || 0),
+    myKills: off ? off.kills : null,
     // 首个阵亡的时间就是「首接触」的时间锚点：没有击杀事件，但谁先倒是有真值的。
     firstT: r.firstDeathSec === null || r.startMs === null ? null : Math.round(r.startMs + r.firstDeathSec * 1000),
     firstIsOurs: r.firstDeathOurTeam === false,
@@ -1132,7 +1150,8 @@ function contactProfileGeo(geo) {
     deaths: [],
     ourDeaths: r.ourDeaths, theirDeaths: r.theirDeaths,
     selfDied: r.selfDied, selfDeathSec: r.selfDeathSec, aliveSec: r.selfAliveSec,
-  }));
+    };
+  });
   return {
     basis: 'geometry',
     rounds: entries.length,
@@ -1152,20 +1171,26 @@ function contactProfileGeo(geo) {
 }
 
 /** 回合时间线：没有击杀事件就用阵亡补，标签按阵亡写。 */
-function timelineGeo(geo) {
+function timelineGeo(geo, join) {
   const s = (geo && geo.survival) || {};
+  const jr = joinRoundsByIndex(join);
   return (Array.isArray(s.byRound) ? s.byRound : []).map((r) => {
+    const off = jr.get(r.round) || null;
     const tags = [];
     if (r.selfDied) tags.push('第 ' + Math.round(r.selfDeathSec) + 's 阵亡');
     if (r.firstDeathIsSelf) tags.push('首死');
     else if (r.firstDeathOurTeam === true) tags.push('队友首死');
     else if (r.firstDeathOurTeam === false) tags.push('首杀在我们');
     return {
-      round: r.round + 1, index: r.round, side: null, win: null, result: null,
+      round: r.round + 1, index: r.round,
+      side: off ? (off.attack ? 'attack' : 'defense') : null,
+      win: off ? off.win === true : null,
+      result: null,
       startMs: r.startMs, endMs: r.endMs,
       durationSec: r.durationSec,
       kills: (r.ourDeaths || 0) + (r.theirDeaths || 0),
-      myKills: null,
+      myKills: off ? off.kills : null,
+      myDamage: off ? off.damage : null,
       ourDeaths: r.ourDeaths, theirDeaths: r.theirDeaths,
       selfAliveSec: r.selfAliveSec,
       tags,
@@ -1209,23 +1234,96 @@ function analyzeReplay(raw = {}) {
   return view;
 }
 
+/**
+ * 残局：本队只剩一个人时面对几个敌人。
+ *
+ * 人数是能从阵亡时序算的（谁在什么时刻倒），但「到底赢没赢」只能来自战绩——
+ * 回放里没有炸弹与结算事件。所以对齐不上战绩时这一项不给数。
+ */
+function clutchGeo(geo, join, selfGuid) {
+  if (!join || !join.ok) {
+    return {
+      available: false, total: 0, won: 0, winRate: null, found: [],
+      note: '残局要判「这一局到底赢没赢」，回放里没有包与结算事件，只在对上官方战绩时给。',
+    };
+  }
+  const deaths = Array.isArray(geo && geo.deaths) ? geo.deaths : [];
+  const surv = (geo && geo.survival) || {};
+  const survRounds = Array.isArray(surv.byRound) ? surv.byRound : [];
+  const teamRounds = (geo && geo.teams && geo.teams.rounds) || {};
+  const jr = joinRoundsByIndex(join);
+  const found = [];
+  for (const [idxStr, set] of Object.entries(teamRounds)) {
+    const idx = Number(idxStr);
+    const off = jr.get(idx);
+    if (!off) continue;
+    const ours = Array.isArray(set.ours) ? set.ours.map(String) : [];
+    const theirs = Array.isArray(set.theirs) ? set.theirs.map(String) : [];
+    if (!ours.length || !theirs.length) continue;
+    const ourD = deaths
+      .filter((d) => d.round === idx && ours.indexOf(String(d.guid)) >= 0)
+      .sort((a, b) => a.t - b.t);
+    const theirD = deaths
+      .filter((d) => d.round === idx && theirs.indexOf(String(d.guid)) >= 0)
+      .sort((a, b) => a.t - b.t);
+    let best = null;
+    ourD.forEach((d, k) => {
+      const ourAlive = Math.max(0, ours.length - (k + 1));
+      const deadEnemies = theirD.filter((x) => x.t <= d.t).length;
+      const enemyAlive = Math.max(0, theirs.length - deadEnemies);
+      if (ourAlive === 1 && enemyAlive >= 1) {
+        if (!best || enemyAlive > best.enemies) best = { enemies: enemyAlive, at: d.t };
+      }
+    });
+    if (!best) continue;
+    // 锚点用「本队掉到只剩一人」的那一刻，界面上能直接跳到那一段。
+    const winRow = survRounds.find((x) => x.round === idx) || null;
+    found.push({
+      round: idx + 1,
+      index: idx,
+      geo: true,
+      enemies: best.enemies,
+      startT: winRow && winRow.startMs !== null && winRow.startMs !== undefined && best.at !== null ? Math.round(winRow.startMs + best.at * 1000) : null,
+      win: off.win === true,
+      selfAlive: selfGuid ? !ourD.some((d) => String(d.guid) === String(selfGuid)) : null,
+    });
+  }
+  const won = found.filter((f) => f.win).length;
+  return {
+    available: found.length > 0,
+    total: found.length,
+    won,
+    winRate: found.length ? Math.round((won / found.length) * 100) : null,
+    found,
+    note: found.length
+      ? `1vN 局面 ${found.length} 次、赢下 ${won} 次；人数来自阵亡时序，胜负来自官方战绩。`
+      : '这局没有出现「本队只剩一个人」的局面。',
+  };
+}
+
 /** 几何口径入口：只填位置/视角/阵亡能支撑的那些项，其余留空并说明为什么。 */
 function analyzeReplayGeo(replay, geo) {
+  const join = replay.join || null;
   const aim = aimProfileGeo(geo);
-  const contact = contactProfileGeo(geo);
+  const contact = contactProfileGeo(geo, join);
   const position = positionProfile(replay);
   const counterStrafe = counterStrafeProfile(replay);
-  const rounds = timelineGeo(geo);
+  const rounds = timelineGeo(geo, join);
   const surv = geo.survival || {};
+  const js = (join && join.stats) || null;
+  const clutch = clutchGeo(geo, join, replay.selfGuid);
   const view = {
     meta: replay.meta,
     players: replay.players,
     basis: 'geometry',
+    join,
     samples: {
       moves: replay.moves.length,
       shots: 0,
+      // 回放里没有炸弹事件：下包次数不可用，界面与结论都不许据此判「没下包」。
+      plantKnown: false,
       kills: (geo.deaths || []).length,
-      damage: 0,
+      damage: js ? js.damage : 0,
       rounds: rounds.length,
       viewAvailable: aim.available,
       engagements: aim.samples,
@@ -1233,8 +1331,11 @@ function analyzeReplayGeo(replay, geo) {
     aim,
     preAim: { available: false, angles: [], firstDuelPreAimed: null, samples: 0, note: '架点角度要靠开火事件定位，这一版不算。' },
     contact,
-    clutch: { available: false, total: 0, won: 0, winRate: null, found: [], note: '残局胜负要靠击杀归属，回放里没有，这一版不算。' },
-    economy: { available: false, rounds: [], fullBuy: 0, fullBuyWin: null, note: '回放不含购买事件，经济维度不算。' },
+    clutch,
+    economy: {
+      available: false, rounds: [], fullBuy: 0, fullBuyWin: null,
+      note: js ? '官方战绩只给每回合剩余点数，不给购买金额，全起与否判不了。' : '回放不含购买事件，经济维度不算。',
+    },
     utility: { available: false, used: null, followUp: {}, note: '回放不含技能释放事件，道具维度不算。' },
     position,
     counterStrafe,
@@ -1242,8 +1343,19 @@ function analyzeReplayGeo(replay, geo) {
     geo,
     killLog: [],
     selfStats: {
-      kills: null, deaths: num(surv.selfDeaths), headshotKills: null, headshotRate: null,
-      kd: null, damage: null, adr: null, rounds: rounds.length,
+      kills: js ? js.kills : null,
+      deaths: js ? js.deaths : num(surv.selfDeaths),
+      headshotKills: null,
+      headshotRate: js ? js.headshotRate : null,
+      headshotEstimated: js ? js.headshotEstimated : false,
+      kd: js ? js.kd : null,
+      damage: js ? js.damage : null,
+      adr: js ? js.adr : null,
+      adrEstimated: js ? js.adrEstimated : false,
+      kast: js ? js.kast : null,
+      acs: js ? js.acs : null,
+      firstKills: js ? js.firstKills : null,
+      rounds: rounds.length,
       aliveSec: num(surv.avgAliveSec),
     },
   };
@@ -1259,7 +1371,7 @@ const replayApi = {
   aimProfile, preAimProfile, contactProfile, clutchProfile,
   economyProfile, utilityProfile, positionProfile, counterStrafeProfile, timeline, targetsFrom,
   STOP_SPEED, NEED_STOP_SPEED,
-  killLog, selfStats, aimProfileGeo, contactProfileGeo, timelineGeo,
+  killLog, selfStats, aimProfileGeo, contactProfileGeo, timelineGeo, clutchGeo, joinRoundsByIndex,
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = replayApi;

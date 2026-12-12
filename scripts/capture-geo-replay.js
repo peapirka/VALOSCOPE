@@ -64,6 +64,14 @@ app.whenReady().then(async () => {
   await win.webContents.executeJavaScript("document.querySelector('#replayMetrics')?.scrollIntoView({block:'start'}); 1");
   await new Promise((r) => setTimeout(r, 500));
   fs.writeFileSync(path.join(OUT, 'real-replay-geo-metrics.png'), (await win.webContents.capturePage()).toPNG());
+  // 攻防两段复盘：对齐战绩之后这两块才有真实回合，必须留一张证据
+  await win.webContents.executeJavaScript("document.querySelector('#replaySides')?.scrollIntoView({block:'start'}); 1");
+  await new Promise((r) => setTimeout(r, 500));
+  fs.writeFileSync(path.join(OUT, 'real-replay-geo-sides.png'), (await win.webContents.capturePage()).toPNG());
+  // 回合列表：胜负与攻防列
+  await win.webContents.executeJavaScript("document.querySelector('#replayRounds')?.scrollIntoView({block:'start'}); 1");
+  await new Promise((r) => setTimeout(r, 500));
+  fs.writeFileSync(path.join(OUT, 'real-replay-geo-rounds.png'), (await win.webContents.capturePage()).toPNG());
   console.log('ERRORS', JSON.stringify(errors.slice(0, 8)));
   app.exit(0);
 });

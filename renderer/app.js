@@ -2551,7 +2551,11 @@ function renderReplaySides(b) {
       return `<article class="panel side-block">${head}${stats}<p class="side-note">样本只有 ${s.rounds} 回合，不下结论、也不设目标。</p></article>`;
     }
     if (!s.issue) {
-      return `<article class="panel side-block">${head}${stats}<p class="side-note">这条边没有单项指标明显掉队，不硬找问题。</p>${evidenceBlock(s.evidence)}</article>`;
+      // 没有突出问题时也要说清「哪些指标这一局根本没有数据」，否则「没掉队」会被读成「都不错」。
+      const gaps = [s.stats.tradeRate === null ? '补枪' : null, s.stats.headRate === null ? '开火头线' : null,
+        s.stats.openWin === null ? '首接触' : null].filter(Boolean);
+      const gapNote = gaps.length ? `补枪、开火这类需要逐发事件的指标这一局没有数据（${gaps.join('、')}），不参与判断。` : '';
+      return `<article class="panel side-block">${head}${stats}<p class="side-note">这条边没有单项指标明显掉队，不硬找问题。${esc(gapNote)}</p>${evidenceBlock(s.evidence)}</article>`;
     }
     return `<article class="panel side-block">
       ${head}${stats}
@@ -2724,17 +2728,17 @@ function renderReplayClutches(b) {
   el.innerHTML = list.map((c) => `
     <article class="panel clutch-card tone-${esc(c.verdict.tone)}">
       <div class="clutch-head"><span class="section-kicker">残局 · 第 ${c.round} 回合</span><span class="clutch-verdict">${esc(c.verdict.label)}</span></div>
-      <div class="clutch-facts"><b>1v${c.enemies}</b><span>剩 ${c.timeLeftSec === null ? '—' : c.timeLeftSec}s</span><span>${c.planted ? '包已下' : '包未下'}</span><span>${c.win ? '拿下' : '丢掉'}</span>${c.survived ? '<span>存活</span>' : ''}</div>
+      <div class="clutch-facts"><b>1v${c.enemies}</b><span>剩 ${c.timeLeftSec === null ? '—' : c.timeLeftSec + 's'}</span><span>${c.planted === null ? '包状态未知' : (c.planted ? '包已下' : '包未下')}</span><span>${c.win ? '拿下' : '丢掉'}</span>${c.survived ? '<span>存活</span>' : ''}</div>
       <p class="clutch-line"><i>关键决策</i>${esc(c.decision)}</p>
       <p class="clutch-line"><i>敌方位置</i>${c.enemyDropped
         ? '<span class="pending">已按核对结果撤下</span>'
         : (c.enemySeen.length
           ? `${provBadge(c.enemyProvisional)}${c.enemySeen.slice(0, 3).map((e) => `${esc(e.name)}${e.distM === null ? '' : ` · ${e.distM}m`}`).join('、')}`
           : `<span class="pending">待核对</span>`)}</p>
-      <div class="clutch-rows">
+      ${c.geoOnly ? '' : `<div class="clutch-rows">
         <div class="clutch-col right"><b>做对</b><ul>${c.right.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>
         <div class="clutch-col wrong"><b>做错</b><ul>${c.wrong.map((t) => `<li>${esc(t)}</li>`).join('')}</ul></div>
-      </div>
+      </div>`}
       <div class="clutch-foot">${anchorChips(c.anchors, 2)}</div>
     </article>`).join('');
 }
@@ -2815,8 +2819,11 @@ function renderReplayNote(view) {
   const el = $('#replayNote');
   if (!el) return;
   const src = view.meta && view.meta.source === 'demo' ? '演示数据（合成）' : '真实回放';
+  const join = view.join;
   const geoLine = view.basis === 'geometry'
-    ? ' 这一局按<b>交火口径</b>算：国服回放目前只解得出十人位置、视角与回合边界，不含子弹与命中，所以命中率、爆头率、伤害三项不给数；「准星偏差 / 锁定时间 / 头线」取自准星压到敌方头上的那些交火窗口，口径写在指标行的说明里。'
+    ? (join && join.ok
+      ? ` 这一局已对上官方战绩（<b>${esc(join.map || '')}</b>，阵亡指纹吻合 ${Math.round((join.agreement || 0) * 100)}%）：回合胜负、攻防归属、本人击杀与每回合伤害、K/D、爆头率、ADR 取战绩真值；「准星偏差 / 锁定时间 / 头线」仍取自交火窗口——国服回放里没有逐发弹道，这两层是分开算的。`
+      : ' 这一局没能对上官方战绩：回合胜负、攻防归属、K/D、爆头率、ADR 都不给数。国服回放里没有逐发弹道，「准星偏差 / 锁定时间 / 头线」取自准星压到敌方头上的那些交火窗口，口径写在指标行的说明里。')
     : '';
   el.innerHTML = `<b>${esc(src)}</b> · 只在本机分析，回放文件不上传。解析不出的指标直接留空；拿不准的条目在上面的待核对里，核对前不当定论。${geoLine}`;
 }
@@ -2968,6 +2975,8 @@ function renderReplay() {
       : `${s.shots || 0} 次开火`;
     const bits = [`${s.rounds || 0} 回合`, fireBit, `${s.moves || 0} 帧`];
     if (v.meta && v.meta.map) bits.unshift(v.meta.map);
+    // 对齐状态是这一页最该先看见的事：回合胜负与 K/D 到底有没有真值来源。
+    if (v.join && v.join.ok) bits.push(`战绩已对齐 ${Math.round((v.join.agreement || 0) * 100)}%`);
     meta.textContent = bits.join(' · ');
   }
 
@@ -3115,8 +3124,10 @@ function renderReplayVitals(r) {
   if (note) {
     const noShots = !v.shots;
     const hasWindows = Number(v.roundWindows || 0) > 0;
-    if (noShots && hasWindows) {
-      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界都是真的。开火与命中这一层（子弹、伤害、爆头）回放里没有，所以命中率/爆头率/伤害不给数；头线、准星偏差、锁定时间改用「准星压到敌方头上的交火窗口」来算，阵亡与存活时长由位置流中断还原。`;
+    if (noShots && hasWindows && v.join && v.join.ok) {
+      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界都是真的。这一局已对上官方战绩（阵亡指纹吻合 ${Math.round((v.join.agreement || 0) * 100)}%），回合胜负、攻防归属、本人击杀与每回合伤害、K/D、爆头率、ADR、残局胜负取战绩真值；逐发弹道与弹着点回放里没有，头线、准星偏差、锁定时间改用「准星压到敌方头上的交火窗口」来算。`;
+    } else if (noShots && hasWindows) {
+      note.textContent = `位置、视角和 ${Number(v.roundWindows)} 个回合的边界都是真的。开火与命中这一层（子弹、伤害、爆头）回放里没有，所以命中率/爆头率/伤害不给数；头线、准星偏差、锁定时间改用「准星压到敌方头上的交火窗口」来算，阵亡与存活时长由位置流中断还原。这一局没能对上官方战绩，回合胜负与 K/D 也留空。`;
     } else if (noShots) {
       note.textContent = '这份回放只解出了位置与视角：开火与命中这一层没有，枪法类指标一律不显示，也不拿估算值凑数。';
     } else {
