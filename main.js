@@ -1269,6 +1269,41 @@ async function runSmokeTest() {
       await new Promise((r) => setTimeout(r, 200));
       return shot;
     })()`);
+    // 偏好持久化：写入 → reload 页面模拟退出重进 → 断言外观 class 与设置控件都从磁盘恢复。
+    // 这个 bug 的根因是启动只在数据页回填偏好，默认停在总览页时等于没恢复，必须整页重载才能守护。
+    await mainWindow.webContents.executeJavaScript(`(async () => {
+      await window.valoscope.saveSettings({ theme: 'dark', fontScale: 'large', compactRows: true, reduceMotion: true });
+      return true;
+    })()`);
+    await mainWindow.webContents.reload();
+    // init() 是异步的，等首屏指标卡渲染出来再读，避免读到空 DOM。
+    for (let i = 0; i < 60; i += 1) {
+      const ready = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#metricGrid .metric-card').length > 0`).catch(() => false);
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    checks.settingsPersistAfterReload = await mainWindow.webContents.executeJavaScript(`(() => {
+      const body = document.body;
+      return {
+        fontLarge: body.classList.contains('font-large'),
+        compact: body.classList.contains('compact'),
+        reduceMotion: body.classList.contains('reduce-motion'),
+        scaleVar: getComputedStyle(body).getPropertyValue('--font-scale').trim(),
+        fontSelect: document.querySelector('#modalSettingFontScale')?.value,
+        compactCheck: document.querySelector('#modalSettingCompact')?.checked,
+        motionCheck: document.querySelector('#modalSettingMotion')?.checked,
+      };
+    })()`);
+    {
+      const sp = checks.settingsPersistAfterReload;
+      sp.ok = sp.fontLarge === true && sp.compact === true && sp.reduceMotion === true
+        && Number(sp.scaleVar) === 1.12 && sp.fontSelect === 'large'
+        && sp.compactCheck === true && sp.motionCheck === true;
+    }
+    await mainWindow.webContents.executeJavaScript(`(async () => {
+      await window.valoscope.saveSettings({ theme: 'dark', fontScale: 'normal', compactRows: false, reduceMotion: false });
+      return true;
+    })()`);
       checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
       && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
@@ -1319,6 +1354,7 @@ async function runSmokeTest() {
       && checks.autoRefreshExpired?.statusWarn === true && checks.autoRefreshExpired?.reconnectVisible === true
       && checks.autoRefreshExpired?.toastAction === true
       && checks.syncIpcError?.opened === true && checks.syncIpcError?.title === '重新授权 WeGame'
+      && checks.settingsPersistAfterReload?.ok === true
       && smokeErrors.length === 0;
   } catch (error) {
     checks.passed = false;

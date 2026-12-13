@@ -1172,11 +1172,10 @@ function matchesSizeLabel(matches) {
   return matchesSizeCache.label;
 }
 
-function renderDataPage() {
-  $('#dataStat').textContent = `${state.data.matches.length} 场对局 · ${matchesSizeLabel(state.data.matches)}`;
-  // 报告只统计时间范围内的竞技对局，统计文案跟着报告模块自己的筛选走。
-  updateReportStat();
-  const settings = state.data.settings || {};
+// 把已保存的偏好回填到设置控件、并把外观 class 落到 body。
+// 只做「读档」，不写盘、不碰字号（字号由 applyFontScale 单独负责，避免主题切换打回档位）。
+// 启动、切到数据页、设置变更三条路径都走这里，保证任何页面进入时偏好都已生效。
+function restoreSavedSettings(settings = {}) {
   const compact = Boolean(settings.compactRows);
   $('#modalSettingCompact').checked = compact;
   $('#modalSettingMotion').checked = Boolean(settings.reduceMotion);
@@ -1186,12 +1185,16 @@ function renderDataPage() {
   $('#modalSettingPageSize').value = String(settings.pageSize ?? 10);
   $('#modalSettingMode').value = settings.defaultMode || 'all';
   $('#modalSettingTheme').value = settings.theme || 'dark';
-  // 这里只回填控件，不改字号：字号属于全局外观，由设置保存链与启动初始化负责。
-  // 以前在这里顺手 applyFontScale，导致点一下标题栏主题按钮也顺手把字号打回标准。
-  const fontScale = FONT_SCALES.includes(settings.fontScale) ? settings.fontScale : 'normal';
-  $('#modalSettingFontScale').value = fontScale;
+  $('#modalSettingFontScale').value = FONT_SCALES.includes(settings.fontScale) ? settings.fontScale : 'normal';
   document.body.classList.toggle('compact', compact);
   document.body.classList.toggle('reduce-motion', Boolean(settings.reduceMotion));
+}
+
+function renderDataPage() {
+  $('#dataStat').textContent = `${state.data.matches.length} 场对局 · ${matchesSizeLabel(state.data.matches)}`;
+  // 报告只统计时间范围内的竞技对局，统计文案跟着报告模块自己的筛选走。
+  updateReportStat();
+  restoreSavedSettings(state.data.settings || {});
 }
 
 // 「关于」页：版本号来自主进程 package.json，检查更新走 GitHub Releases。
@@ -2592,6 +2595,9 @@ async function init() {
     applyTheme({ theme: data.settings?.theme || 'dark', dark: data.themeDark });
     // 启动就按存下的档位落地字号：否则存了「大」也一直是标准，直到别处顺手重算一次才突然变大。
     applyFontScale(data.settings?.fontScale);
+    // 紧凑列表/降低动效等偏好此前只在渲染数据页时回填，默认停在其他页就等于没恢复，
+    // 打开设置弹窗看到的还是默认控件值。启动时无条件读档一次，不必等切页。
+    restoreSavedSettings(data.settings || {});
     renderAll();
     loadAboutInfo();
     if (data.wegameCredential?.expired) {
