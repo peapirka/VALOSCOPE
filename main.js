@@ -377,6 +377,8 @@ async function runSmokeTest() {
       };
     })()`);
     checks.heatmapFlip = await mainWindow.webContents.executeJavaScript(`(async () => {
+      // 二级页 mapPageIn 入场动画 .3s 未结束时读 transform 会拿到中间帧，先等它落定。
+      await new Promise((r) => setTimeout(r, 380));
       const block = document.querySelector('#mapDetailView .heatmap-block');
       const button = block?.querySelector('[data-heat-flip]');
       if (!button) return { ok: false };
@@ -416,6 +418,8 @@ async function runSmokeTest() {
     // 界面缩放不得挪动点位锚点：切换 font-scale 后，圆点 <i> 的屏幕中心必须原地不动。
     // 旧版 label 是 flex 整体 translate(-50%,-50%)，字号一变整块变宽、圆点跟着漂。
     checks.heatmapScaleStable = await mainWindow.webContents.executeJavaScript(`(async () => {
+      // 同上：入场动画会让整页位移，必须在动画结束后再测点位相对 stage 的坐标。
+      await new Promise((r) => setTimeout(r, 380));
       const stage = document.querySelector('#mapDetailView .heatmap-stage');
       const callout = stage?.querySelector('.heatmap-callout i');
       if (!callout) return { ok: false, reason: 'no callout dot' };
@@ -495,6 +499,24 @@ async function runSmokeTest() {
     await new Promise((resolve) => setTimeout(resolve, 320));
     fs.writeFileSync(path.join(app.getPath('temp'), 'valoscope-smoke-output', 'smoke-map-detail-light.png'), (await mainWindow.webContents.capturePage()).toPNG());
     await mainWindow.webContents.executeJavaScript(`(() => { const b=document.body; b.classList.remove('theme-light','theme-dark'); b.classList.add('${themeBeforeLightShot}'); return true; })()`);
+    // 在热力图二级页里切主题：主题要变，但二级页不能被 renderAll → renderMaps 关掉。
+    checks.themeSwitchKeepsDetail = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const view = document.querySelector('#mapDetailView');
+      if (!view || view.hidden) return { ok: false, reason: 'detail closed before switch' };
+      // 先固定深色：这条 saveSettings 本身是纯外观变化，也不该关掉二级页。
+      await window.valoscope.saveSettings({ theme: 'dark' });
+      await new Promise(r => setTimeout(r, 220));
+      const darkOk = document.body.classList.contains('theme-dark') && !view.hidden && Boolean(view.querySelector('.heatmap-block'));
+      // 点标题栏主题按钮切到浅色，二级页与热力图必须保持打开。
+      document.querySelector('#themeQuickButton').click();
+      await new Promise(r => setTimeout(r, 260));
+      const lightOk = document.body.classList.contains('theme-light') && !view.hidden && Boolean(view.querySelector('.heatmap-block'));
+      const calloutsStillThere = view.querySelectorAll('.heatmap-callout').length > 0;
+      // 恢复深色，避免污染后续 themeQuick 检查。
+      await window.valoscope.saveSettings({ theme: 'dark' });
+      await new Promise(r => setTimeout(r, 220));
+      return { ok: darkOk && lightOk && calloutsStillThere, darkOk, lightOk, calloutsStillThere };
+    })()`);
     checks.mapDetailBack = await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('#mapDetailView [data-map-back]')?.click();
       await new Promise(r => setTimeout(r, 320));
@@ -1260,6 +1282,7 @@ async function runSmokeTest() {
       && checks.heatmapCallouts?.allInBounds === true && checks.heatmapCallouts?.clearFont === true
       && checks.heatmapFlip?.ok === true && checks.heatmapScaleStable?.ok === true
       && checks.heatmapIntensity?.ok === true && checks.heatmapThemeLook?.ok === true
+      && checks.themeSwitchKeepsDetail?.ok === true
       && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true

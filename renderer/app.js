@@ -2495,12 +2495,21 @@ function bindEvents() {
   });
   api.onDataChanged(setState);
   api.onSettingsChanged((settings) => {
-    state.data.settings = { ...(state.data.settings || {}), ...settings };
+    const prev = state.data.settings || {};
+    state.data.settings = { ...prev, ...settings };
     // 字号跟着设置走：主进程存的档位就是唯一真值，重启与外部改动都靠这里落地。
     applyFontScale(settings.fontScale);
+    // renderDataPage 只回填控件 + 切 compact/reduce-motion 的 body class，不重建数据页。
     renderDataPage();
-    renderFilterOptions();
-    renderAll();
+    // 只有影响数据口径的设置才重建页面。renderAll → renderMaps 开头会 closeMapDetail，
+    // 若主题/字号这类纯外观变化也走它，正在看热力图二级页时点一下切主题就被踢回列表。
+    const DATA_KEYS = ['defaultRange', 'defaultMode', 'pageSize'];
+    const dataChanged = DATA_KEYS.some((key) => settings[key] !== undefined && settings[key] !== prev[key]);
+    const detailOpen = !$('#mapDetailView').hidden;
+    if (dataChanged || !detailOpen) {
+      renderFilterOptions();
+      renderAll();
+    }
   });
   api.onThemeChanged(({ theme, dark }) => applyTheme({ theme: theme || state.data.settings?.theme, dark }));
   api.onNotice(({ message, type }) => toast(message, type || 'warning'));
