@@ -31,7 +31,6 @@
         <button class="nav-item active" data-page="overview"><span data-icon="grid"></span><span>总览</span><span class="nav-indicator"></span></button>
         <button class="nav-item" data-page="matches"><span data-icon="crosshair"></span><span>对战记录</span><span class="nav-count" id="navMatchCount">0</span></button>
         <button class="nav-item" data-page="deep"><span data-icon="bolt"></span><span>深度复盘</span><span class="nav-beta">BETA</span></button>
-        <button class="nav-item" data-page="replay"><span data-icon="target"></span><span>录像分析</span><span class="nav-beta">BETA</span></button>
         <button class="nav-item" data-page="maps"><span data-icon="map"></span><span>地图分析</span></button>
         <button class="nav-item" data-page="agents"><span data-icon="agent"></span><span>英雄分析</span></button>
         <button class="nav-item" data-page="career"><span data-icon="trophy"></span><span>生涯档案</span></button>
@@ -220,128 +219,6 @@
           <p class="deep-note" id="deepNote"></p>
         </section>
 
-        <section class="page" id="page-replay" hidden>
-          <div class="deep-bar">
-            <button class="button primary" id="replayImportButton"><span data-icon="upload"></span>选择 .vrf 回放</button>
-            <button class="button ghost" id="replayLastButton" hidden><span data-icon="replay"></span>继续分析上次那场</button>
-            <button class="button ghost" id="replayDemoButton"><span data-icon="sparkles"></span>载入演示回放</button>
-            <span class="deep-samples" id="replayMeta">尚未载入回放</span>
-          </div>
-          <div class="replay-recent" id="replayRecent" hidden></div>
-          <div class="replay-notice" id="replayNotice" hidden></div>
-
-          <div class="replay-identity" id="replayIdentity" hidden>
-            <div class="replay-identity-main">
-              <span class="replay-identity-tag" id="replayIdentityTag">本场视角</span>
-              <b id="replayIdentityName">—</b>
-              <span class="replay-identity-why" id="replayIdentityWhy"></span>
-            </div>
-            <button class="button ghost slim" id="replaySwitchSelf">不是我？换视角</button>
-          </div>
-
-          <div class="replay-pickself panel" id="replayPickSelf" hidden>
-            <h3>这十个人里，哪个是你？</h3>
-            <p class="replay-pickself-note" id="replayPickSelfNote">回放是服务器侧录像，本身不记录「谁在录制」。点一下你的英雄，整页分析就会切换到这个视角。</p>
-            <div class="replay-pickself-grid" id="replayPickSelfGrid"></div>
-          </div>
-
-          <div class="replay-vitals panel" id="replayVitals" hidden>
-            <div class="replay-vitals-head">
-              <span class="section-kicker">REPLAY</span>
-              <h3>这份回放读出了什么</h3>
-              <span class="replay-vitals-flag" id="replayVitalsFlag"></span>
-            </div>
-            <div class="replay-vitals-meta" id="replayVitalsMeta"></div>
-            <div class="replay-vitals-slots" id="replayVitalsSlots"></div>
-            <p class="replay-vitals-note" id="replayVitalsNote"></p>
-          </div>
-
-          <div class="replay-heat panel" id="replayHeat" hidden>
-            <div class="replay-heat-head">
-              <div><span class="section-kicker">POSITION</span><h3>你在这张图上待得最久的地方</h3></div>
-              <span class="replay-heat-note">按位置采样聚合，越亮停留越久</span>
-            </div>
-            <div class="replay-heat-canvas" id="replayHeatCanvas"></div>
-          </div>
-
-          <div class="replay-empty panel" id="replayEmpty">
-            <div class="replay-empty-icon" data-icon="target"></div>
-            <h3>把一场对局，拆到每一个回合</h3>
-            <p>选择游戏自动录下的 <code>.vrf</code> 回放：国服（WeGame）在 <code>\WeGameApps\rail_apps\无畏契约…\live\ShooterGame\Saved\Demos</code>，国际版在 <code>%LOCALAPPDATA%\VALORANT\Saved\Demos</code>。程序会自动找到这两个位置，并记住你上次用过的目录，下次直接停在那里。</p>
-            <p><b>真实国服回放现在能算：</b>十人位置与视角、回合边界、阵亡与存活、交火窗口、首死与首杀归属、站位热力图。</p>
-            <p><b>如果同一局在战绩里同步过：</b>程序会用「本人每回合是否阵亡」的指纹去认局，对上就补上回合胜负、攻防归属、本人击杀与每回合伤害、K/D、爆头率、ADR、残局胜负——这些取官方真值，不靠推算。对不上就明确写「未对齐」，不留假数。</p>
-            <p><b>国服回放里读不出来的：</b>逐发弹道与弹着点、逐枪爆头判定、补枪归属、经济购买、技能释放。这几项会直接留空，不拿估算值凑数。</p>
-            <p class="replay-empty-note">回放格式由社区逆向、Riot 未公开，可能随游戏版本失效。想先看完整界面长什么样，点「载入演示回放」——那是一份<b>合成</b>的对局，上面读不出来的那几项在里面是写死的剧本，能显示，但不代表真实回放能算。</p>
-            <div class="replay-diagnostic" id="replayDiagnostic" hidden>
-              <b class="replay-diag-title" id="replayDiagTitle"></b>
-              <p class="replay-diag-hint" id="replayDiagHint"></p>
-            </div>
-            <div class="replay-cap-grid">
-              <span>一句话诊断与评分</span><span>交火头线率 / 预瞄偏差</span><span>锁定耗时</span><span>首死与存活</span><span>回合时间线</span><span>站位热力图</span><span>逐次交火明细</span><span>回合 / 交火联动</span>
-            </div>
-          </div>
-
-          <div id="replayResult" hidden>
-            <!-- 首屏只放 5 项：一句话诊断 / 总分与变化 / 最严重的问题 / 2 条证据 / 唯一目标 -->
-            <article class="panel brief" id="replayBrief">
-              <div class="brief-head">
-                <div class="brief-headline-wrap">
-                  <span class="brief-kicker">一句话诊断</span>
-                  <p class="brief-headline" id="briefHeadline"></p>
-                  <div class="brief-anchors" id="briefAnchors"></div>
-                </div>
-                <div class="brief-score" id="briefScore"></div>
-              </div>
-              <div class="brief-issue" id="briefIssue"></div>
-              <div class="brief-evidence" id="briefEvidence"></div>
-              <div class="brief-goal" id="briefGoal"></div>
-              <div class="score-breakdown" id="scoreBreakdown" hidden></div>
-            </article>
-
-            <div class="side-review" id="replaySides"></div>
-
-            <div id="replayHeroCard"></div>
-
-            <article class="panel brief-panel">
-              <div class="deep-card-head"><div><span class="section-kicker">METRICS</span><h3>关键指标</h3><p>按类别折叠看。绿＝占优、黄＝在区间里、红＝明显短板；箭头朝上越高越好，朝下越低越好。点回合号跳到对应回合并筛出那几枪。</p></div><span class="deep-flag" id="replayMetricFlag"></span></div>
-              <div class="ref-bar" id="replayRefBar"></div>
-              <div class="chart-grid">
-                <figure class="chart-card">
-                  <figcaption>五维能力<em>只画算得出来的维度，和下方总分构成同一份数</em></figcaption>
-                  <div id="replayRadar"></div>
-                </figure>
-                <figure class="chart-card">
-                  <figcaption>预瞄偏差分布<em id="replayScatterNote">一点一枪，中心十字＝准星正中，横带＝头线判定带</em></figcaption>
-                  <div id="replayScatter"></div>
-                </figure>
-              </div>
-              <div class="metric-tabs" id="replayMetricTabs"></div>
-              <div class="metric-table" id="replayMetrics"></div>
-            </article>
-
-            <div class="clutch-grid" id="replayClutches"></div>
-
-            <div class="jump-note" id="replayJumpNote" hidden></div>
-
-            <article class="panel brief-panel">
-              <div class="deep-card-head"><div><span class="section-kicker">ROUNDS</span><h3>回合时间线</h3><p>只标高光与致命回合。点一回合，下面的逐枪就只看这一回合。</p></div><span class="deep-flag" id="replayRoundFlag"></span></div>
-              <div class="replay-rounds" id="replayRounds"></div>
-            </article>
-
-            <article class="panel brief-panel pending-panel">
-              <div class="deep-card-head"><div><span class="section-kicker">UNVERIFIED</span><h3>待核对</h3><p>回放确认不了的部分。核对前依赖它的结论只标「待核对」，不当定论；标「无法核对」会把这些结论直接撤掉。</p></div><span class="deep-flag" id="replayPendingFlag"></span></div>
-              <div class="pending-list" id="replayPending"></div>
-            </article>
-
-            <details class="panel shot-fold" id="replayShotFold">
-              <summary><span class="shot-fold-title"><b id="replayShotFoldTitle">逐枪明细</b><i id="replayShotFoldHint">默认只看高光与致命回合</i></span><span class="shot-fold-count" id="replayShotCount"></span></summary>
-              <div class="shot-tabs" id="replayShotTabs"></div>
-              <div class="replay-shots" id="replayShots"></div>
-            </details>
-
-            <p class="deep-note" id="replayNote"></p>
-          </div>
-        </section>
 
         <section class="page" id="page-data" hidden>
           <div class="data-hero panel">
@@ -506,16 +383,7 @@
   <script src="demo-data.js"></script>
   <script src="../core/analytics.js"></script>
   <script src="../core/deep.js"></script>
-  <script src="../core/replay.js"></script>
-  <script src="../core/replay-demo.js"></script>
-  <script src="../core/baseline.js"></script>
-  <script src="../core/reference.js"></script>
-  <script src="../core/brief.js"></script>
-  <script src="../core/glossary.js"></script>
-  <script src="../core/heroes.js"></script>
-  <script src="../core/coach.js"></script>
   <script src="report.js"></script>
-  <script src="replay-charts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

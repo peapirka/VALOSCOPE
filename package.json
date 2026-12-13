@@ -1,7 +1,7 @@
 {
   "name": "valoscope",
   "productName": "VALOSCOPE 无畏档案",
-  "version": "1.41.2",
+  "version": "1.42.0",
   "description": "个人无畏契约战绩记录与分析桌面软件",
   "main": "main.js",
   "author": "VALOSCOPE",
@@ -15,9 +15,7 @@
     "build": "electron-builder --win portable",
     "pack": "electron-builder --dir"
   },
-  "dependencies": {
-    "@windowsedd/valo-replay-parser": "^0.1.0"
-  },
+  "dependencies": {},
   "devDependencies": {
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0"
@@ -37,9 +35,6 @@
       "renderer/**/*",
       "assets/**/*",
       "package.json"
-    ],
-    "asarUnpack": [
-      "node_modules/@windowsedd/valo-replay-parser/**/*"
     ],
     "win": {
       "target": [

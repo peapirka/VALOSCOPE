@@ -319,7 +319,7 @@
         lowAgentIcon ? `<img class="insight-img" src="${lowAgentIcon}" alt="">` : '',
         lowAgent?.name || '暂无数据',
         lowAgent ? `${Math.round(lowAgent.winRate)}% · KD ${fmt(lowAgent.kd, 2)}` : '暂无明显低效英雄',
-        lowAgent ? `常用但胜率低于整体（${Math.round(overallWin)}%）${lowWinAgents.length > 1 ? `，${lowWinAgents.slice(1).map((a) => a.name).join('、')} 也偏弱` : ''}。可暂缓使用或先看录像。` : '目前常用英雄胜率都达标。'),
+        lowAgent ? `常用但胜率低于整体（${Math.round(overallWin)}%）${lowWinAgents.length > 1 ? `，${lowWinAgents.slice(1).map((a) => a.name).join('、')} 也偏弱` : ''}。可暂缓使用或先去深度复盘里看那几场。` : '目前常用英雄胜率都达标。'),
       card('weak accent-purple', '突破口 · FOCUS',
         '<div class="focus-arrow">↗</div>',
         improve?.label || '暂无数据',
