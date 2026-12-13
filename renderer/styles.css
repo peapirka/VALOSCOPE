@@ -216,14 +216,14 @@ body.theme-light .wegame-filter select{background:rgba(255,255,255,.6)}
 .heatmap-spawn.atk{color:#ff6b7a}.heatmap-spawn.def{color:#7fb0ff}
 .heatmap-foot{margin-top:9px;font-size:calc(9px * var(--font-scale,1));color:var(--muted-2);line-height:1.5}
 .heatmap-switch button[data-heat-flip].active,.heatmap-switch button[data-heat-callouts].active{background:rgba(103,232,249,.14);color:var(--cyan)}
-/* 热力靠暗底发光才读得出层次：浅色主题也走与深色相同的暗底与 screen 混合，
-   只改背景与叠加方式，HEAT_STOPS 色表在两种主题下完全一致。 */
-body.theme-light .heatmap-stage{background:#0c121c}
-body.theme-light .heatmap-stage img{opacity:.82}
-body.theme-light .heatmap-canvas{mix-blend-mode:screen;opacity:1}
-body.theme-light .heatmap-callout b{color:#fff;background:rgba(8,12,19,.62);box-shadow:none}
-body.theme-light .heatmap-spawn b{background:rgba(9,13,20,.85)}
-body.theme-light .heatmap-callout.zone-other{color:#e2e8f0}
+/* 浅色主题保留浅底：热力用正常叠加原样显示色表，不被正片叠底压暗，也不靠暗底发光。
+   两种主题只换背景与标注配色，HEAT_STOPS 色表完全一致。 */
+body.theme-light .heatmap-stage{background:#e6eaf0}
+body.theme-light .heatmap-stage img{opacity:.9}
+body.theme-light .heatmap-canvas{mix-blend-mode:normal;opacity:1}
+body.theme-light .heatmap-callout b{color:#111827;background:rgba(255,255,255,.82);box-shadow:0 0 0 1px rgba(0,0,0,.06)}
+body.theme-light .heatmap-spawn b{background:rgba(255,255,255,.9)}
+body.theme-light .heatmap-callout.zone-other{color:#1f2937}
 @media(prefers-reduced-motion:reduce){.heatmap-rotor,.heatmap-callout,.heatmap-spawn{transition:none}}
 
 /* ---- 地图二级页：地图分析首页只看胜率/攻守，点开进入热力图与明细 ---- */

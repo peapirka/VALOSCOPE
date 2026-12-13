@@ -476,15 +476,25 @@ async function runSmokeTest() {
       const light = { bg: getComputedStyle(stage).backgroundColor, blend: getComputedStyle(canvas).mixBlendMode, rgb: colors() };
       apply(saved);
       const darkBg = dark.bg === 'rgb(12, 18, 28)';
-      const lightBg = light.bg === 'rgb(12, 18, 28)';
+      // 浅色主题必须保留浅底，不能为了热力效果把地图刷成深色；色表仍与深色一致。
+      const lightBg = light.bg === 'rgb(230, 234, 240)';
       const sameColors = dark.rgb.every((v, i) => v === light.rgb[i]);
-      return { ok: darkBg && lightBg && light.blend === 'screen' && sameColors, dark, light, darkBg, lightBg, sameColors };
+      return { ok: darkBg && lightBg && light.blend === 'normal' && sameColors, dark, light, darkBg, lightBg, sameColors };
     })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
     await mainWindow.webContents.capturePage();
     await new Promise((resolve) => setTimeout(resolve, 400));
     fs.writeFileSync(path.join(app.getPath('temp'), 'valoscope-smoke-output', 'smoke-map-detail.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    // 浅色主题单独留一张图，目视核对浅底下热力与标注仍然清楚。
+    const themeBeforeLightShot = await mainWindow.webContents.executeJavaScript(`(() => {
+      const b = document.body;
+      const cur = b.classList.contains('theme-light') ? 'theme-light' : 'theme-dark';
+      b.classList.remove('theme-light', 'theme-dark'); b.classList.add('theme-light'); return cur;
+    })()`);
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    fs.writeFileSync(path.join(app.getPath('temp'), 'valoscope-smoke-output', 'smoke-map-detail-light.png'), (await mainWindow.webContents.capturePage()).toPNG());
+    await mainWindow.webContents.executeJavaScript(`(() => { const b=document.body; b.classList.remove('theme-light','theme-dark'); b.classList.add('${themeBeforeLightShot}'); return true; })()`);
     checks.mapDetailBack = await mainWindow.webContents.executeJavaScript(`(async () => {
       document.querySelector('#mapDetailView [data-map-back]')?.click();
       await new Promise(r => setTimeout(r, 320));
