@@ -676,11 +676,15 @@ function calloutLayerHtml(meta) {
   const points = A.calloutPoints(meta);
   if (!points.length) return '';
   // 出生点另画大标记，不在普通点位里重复；其余点位用官方中文名。
-  const labels = points.filter((p) => !p.isSpawn).map((p) => `<span class="heatmap-callout ${calloutClass(p.region)}" style="left:${(p.x * 100).toFixed(2)}%;top:${(p.y * 100).toFixed(2)}%"><i></i><b>${esc(p.name)}</b></span>`).join('');
+  // data-x/data-y 存未翻转的基准坐标，翻转时由 JS 镜像成 1-x / 1-y 并做位移动画；
+  // 文字层不参与 rotor 旋转，避免二次 GPU 合成导致字迹发虚。
+  const flip = state.heatmapFlipped;
+  const place = (x, y) => `left:${((flip ? 1 - x : x) * 100).toFixed(2)}%;top:${((flip ? 1 - y : y) * 100).toFixed(2)}%`;
+  const labels = points.filter((p) => !p.isSpawn).map((p) => `<span class="heatmap-callout ${calloutClass(p.region)}" data-x="${p.x.toFixed(5)}" data-y="${p.y.toFixed(5)}" style="${place(p.x, p.y)}"><i></i><b>${esc(p.name)}</b></span>`).join('');
   const { attack, defense } = A.spawnPoints(meta);
   const spawns = [
-    attack ? `<span class="heatmap-spawn atk" style="left:${(attack.x * 100).toFixed(2)}%;top:${(attack.y * 100).toFixed(2)}%"><b>攻方出生</b></span>` : '',
-    defense ? `<span class="heatmap-spawn def" style="left:${(defense.x * 100).toFixed(2)}%;top:${(defense.y * 100).toFixed(2)}%"><b>守方出生</b></span>` : '',
+    attack ? `<span class="heatmap-spawn atk" data-x="${attack.x.toFixed(5)}" data-y="${attack.y.toFixed(5)}" style="${place(attack.x, attack.y)}"><b>攻方出生</b></span>` : '',
+    defense ? `<span class="heatmap-spawn def" data-x="${defense.x.toFixed(5)}" data-y="${defense.y.toFixed(5)}" style="${place(defense.x, defense.y)}"><b>守方出生</b></span>` : '',
   ].join('');
   return `<div class="heatmap-callouts">${labels}${spawns}</div>`;
 }
@@ -703,7 +707,8 @@ function heatmapBlockHtml(name, id, large = false) {
       <button data-heat-flip class="${state.heatmapFlipped ? 'active' : ''}" title="旋转 180°，攻守上下对调">反转</button>
     </div></div>
     <div class="heatmap-stage${state.heatmapFlipped ? ' flipped' : ''}">
-      <div class="heatmap-rotor">${src ? `<img src="${src}" alt="${esc(name)} 小地图" data-orient="${orient}"/>` : ''}<canvas class="heatmap-canvas" width="${large ? 480 : 320}" height="${large ? 480 : 320}"></canvas>${calloutLayerHtml(meta)}</div>
+      <div class="heatmap-rotor">${src ? `<img src="${src}" alt="${esc(name)} 小地图" data-orient="${orient}"/>` : ''}<canvas class="heatmap-canvas" width="${large ? 480 : 320}" height="${large ? 480 : 320}"></canvas></div>
+      ${calloutLayerHtml(meta)}
     </div>
     <div class="heatmap-foot">${esc(note)}</div>
   </div>`;
@@ -2291,8 +2296,22 @@ function bindEvents() {
     if (flip) {
       event.stopPropagation();
       state.heatmapFlipped = !state.heatmapFlipped;
-      // 只切 class，让 CSS transform 走动画；不重建 DOM，否则动画会被打断。
-      $$('.heatmap-block').forEach((block) => block.querySelector('.heatmap-stage')?.classList.toggle('flipped', state.heatmapFlipped));
+      // 底图与热力走 rotor 的 transform 旋转动画；文字层独立，按基准坐标镜像，
+      // 用 left/top 位移过渡，文字全程不旋转 -> 翻转后依然清晰可读。
+      $$('.heatmap-block').forEach((block) => {
+        const stage = block.querySelector('.heatmap-stage');
+        if (!stage) return;
+        stage.classList.toggle('flipped', state.heatmapFlipped);
+        stage.querySelectorAll('.heatmap-callout,.heatmap-spawn').forEach((label) => {
+          const x = Number(label.dataset.x);
+          const y = Number(label.dataset.y);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+          const px = state.heatmapFlipped ? 1 - x : x;
+          const py = state.heatmapFlipped ? 1 - y : y;
+          label.style.left = `${(px * 100).toFixed(2)}%`;
+          label.style.top = `${(py * 100).toFixed(2)}%`;
+        });
+      });
       $$('[data-heat-flip]').forEach((button) => button.classList.toggle('active', state.heatmapFlipped));
       return;
     }
@@ -2306,7 +2325,7 @@ function bindEvents() {
         const stage = block.querySelector('.heatmap-stage');
         const old = stage?.querySelector('.heatmap-callouts');
         if (old) old.remove();
-        if (state.heatmapShowCallouts && stage) stage.querySelector('.heatmap-rotor')?.insertAdjacentHTML('beforeend', calloutLayerHtml(meta));
+        if (state.heatmapShowCallouts && stage) stage.insertAdjacentHTML('beforeend', calloutLayerHtml(meta));
       });
       return;
     }

@@ -190,38 +190,37 @@ body.theme-light .wegame-filter select{background:rgba(255,255,255,.6)}
 .heatmap-switch button:hover{color:var(--text)}
 .heatmap-switch button.active{background:var(--red-soft);color:var(--red)}
 .heatmap-stage{position:relative;width:100%;aspect-ratio:1/1;overflow:hidden;border-radius:10px;border:1px solid var(--line);background:#0c121c}
-/* 反转：底图、热力点与官方点位都在同一个 rotor 里整体转 180°，保证点位与热力点同步。
-   文字反向旋转同等角度，避免翻转后倒着读。动画走 transform，不重绘 canvas。 */
+/* 反转：只有底图与热力点所在的 rotor 整体转 180°（transform 动画，不重绘 canvas）。
+   文字层独立在 rotor 之外，翻转时由 JS 把 left/top 镜像并做位移过渡，文字全程不旋转，
+   不会再出现「二次 GPU 合成旋转」导致的字迹发虚。 */
 .heatmap-rotor{position:absolute;inset:0;transform:rotate(0deg);transition:transform .55s cubic-bezier(.22,.75,.2,1)}
 .heatmap-stage.flipped .heatmap-rotor{transform:rotate(180deg)}
-.heatmap-rotor img,.heatmap-rotor canvas,.heatmap-rotor .heatmap-callouts{position:absolute;inset:0}
+.heatmap-rotor img,.heatmap-rotor canvas{position:absolute;inset:0}
 .heatmap-stage img{width:100%;height:100%;object-fit:cover;opacity:.82}
 .heatmap-stage img[data-orient="cw"]{transform:rotate(90deg)}
 .heatmap-stage img[data-orient="ccw"]{transform:rotate(-90deg)}
 .heatmap-stage img[data-orient="r180"]{transform:rotate(180deg)}
 .heatmap-canvas{width:100%;height:100%;pointer-events:none;mix-blend-mode:screen}
-/* 官方点位标签：位置用百分比落在 rotor 内，随反转一起走；字号缩小避免遮挡热力。 */
-.heatmap-callouts{pointer-events:none;inset:0}
-.heatmap-callout,.heatmap-spawn{position:absolute;display:flex;align-items:center;gap:3px;white-space:nowrap;transform:translate(-50%,-50%);transform-origin:center center;line-height:1}
-.heatmap-callout i{width:4px;height:4px;border-radius:50%;background:currentColor;box-shadow:0 0 0 1px rgba(0,0,0,.35);flex:none}
-.heatmap-callout b{font-size:calc(8px * var(--font-scale,1));font-weight:700;color:currentColor;text-shadow:0 1px 3px rgba(0,0,0,.9),0 0 2px rgba(0,0,0,.9)}
+/* 官方点位标签：独立覆盖层，不随 rotor 旋转；用 left/top 位移做翻转动画。
+   字体单独指定为系统无衬线中文字体，字重 600，字号加大，保证小尺寸下清晰可读。 */
+.heatmap-callouts{position:absolute;inset:0;pointer-events:none;z-index:3;font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",sans-serif}
+.heatmap-callout,.heatmap-spawn{position:absolute;display:flex;align-items:center;gap:4px;white-space:nowrap;transform:translate(-50%,-50%);line-height:1;transition:left .55s cubic-bezier(.22,.75,.2,1),top .55s cubic-bezier(.22,.75,.2,1)}
+.heatmap-callout i{width:5px;height:5px;border-radius:50%;background:currentColor;box-shadow:0 0 0 1px rgba(0,0,0,.5);flex:none}
+.heatmap-callout b{font-size:calc(10px * var(--font-scale,1));font-weight:600;letter-spacing:.2px;color:#fff;background:rgba(8,12,19,.62);padding:1px 4px;border-radius:3px;text-shadow:none;-webkit-font-smoothing:antialiased}
 .heatmap-callout.zone-a{color:#ff7b8a}.heatmap-callout.zone-b{color:#ffd166}.heatmap-callout.zone-c{color:#67e8f9}
 .heatmap-callout.zone-mid{color:#c4b5fd}.heatmap-callout.zone-atk{color:#ff8a8a}.heatmap-callout.zone-def{color:#8ab6ff}
-.heatmap-callout.zone-other{color:#cbd5e1}
-.heatmap-spawn{padding:2px 5px;border-radius:5px;background:rgba(9,13,20,.78);border:1px solid currentColor;z-index:2}
-.heatmap-spawn b{font-size:calc(8px * var(--font-scale,1));font-weight:800;color:currentColor;text-shadow:0 1px 2px rgba(0,0,0,.8)}
+.heatmap-callout.zone-other{color:#e2e8f0}
+.heatmap-spawn{padding:2px 6px;border-radius:5px;background:rgba(9,13,20,.85);border:1px solid currentColor;z-index:4}
+.heatmap-spawn b{font-size:calc(10px * var(--font-scale,1));font-weight:700;letter-spacing:.3px;color:currentColor;text-shadow:none;-webkit-font-smoothing:antialiased}
 .heatmap-spawn.atk{color:#ff6b7a}.heatmap-spawn.def{color:#7fb0ff}
-/* 文字层反向旋转：外层 rotor 转 180° 时这里再转回来，标签始终正立可读。 */
-.heatmap-stage.flipped .heatmap-callout,.heatmap-stage.flipped .heatmap-spawn{transform:translate(-50%,-50%) rotate(180deg)}
-.heatmap-callout,.heatmap-spawn{transition:transform .55s cubic-bezier(.22,.75,.2,1)}
 .heatmap-foot{margin-top:9px;font-size:calc(9px * var(--font-scale,1));color:var(--muted-2);line-height:1.5}
 .heatmap-switch button[data-heat-flip].active,.heatmap-switch button[data-heat-callouts].active{background:rgba(103,232,249,.14);color:var(--cyan)}
 body.theme-light .heatmap-stage{background:#e6eaf0}
 body.theme-light .heatmap-stage img{opacity:.9}
 body.theme-light .heatmap-canvas{mix-blend-mode:multiply;opacity:.85}
-body.theme-light .heatmap-callout b{text-shadow:0 1px 2px #fff,0 0 3px #fff}
-body.theme-light .heatmap-spawn{background:rgba(255,255,255,.85)}
-body.theme-light .heatmap-callout.zone-other{color:#334155}
+body.theme-light .heatmap-callout b{color:#111827;background:rgba(255,255,255,.82);box-shadow:0 0 0 1px rgba(0,0,0,.06)}
+body.theme-light .heatmap-spawn{background:rgba(255,255,255,.9)}
+body.theme-light .heatmap-callout.zone-other{color:#1f2937}
 @media(prefers-reduced-motion:reduce){.heatmap-rotor,.heatmap-callout,.heatmap-spawn{transition:none}}
 
 /* ---- 地图二级页：地图分析首页只看胜率/攻守，点开进入热力图与明细 ---- */

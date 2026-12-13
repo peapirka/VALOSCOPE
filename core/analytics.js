@@ -1302,15 +1302,24 @@ function rankLabel(tier) {
 // 所以点位标签与热力点必然对齐，不做任何手工偏移或猜测。
 // 每张图的「攻方/守方」出生点取 regionName==='重生点' 的官方 callout：
 // 裂变峡谷在攻方侧还多一个「桥」，直接取第一个会把攻方判成桥而不是出生点。
-function calloutPoints(mapMeta) {
+function calloutPoints(mapMeta, calib, mask) {
   if (!mapMeta || !Array.isArray(mapMeta.callouts) || !mapMeta.callouts.length) return [];
+  const fit = calib || mapMeta.worldCalib || null;
+  const outline = mask === undefined ? (mapMeta.minimapMask || null) : mask;
   const points = [];
   const seen = new Set();
   for (const callout of mapMeta.callouts) {
     const loc = callout && callout.location;
     if (!loc) continue;
-    const point = mapPoint(loc.x, loc.y, mapMeta);
+    // 走 worldPoint（官方 multiplier + 逐图标定 + 朝向旋转），和热力点同一坐标系。
+    // 不能再走 mapBounds 自归一化：那会把点位按包围盒铺满画布，边缘点位飞出地图轮廓。
+    // 没有标定就不猜坐标，直接跳过，宁可少标也不乱标。
+    const base = fit ? worldPoint(loc.x, loc.y, mapMeta, fit) : null;
+    if (!base) continue;
+    const point = orientPoint(base, mapMeta.orientation);
     if (!point) continue;
+    // 官方 callouts 也可能落在不可走区（少数图有 1 个越界点），用遮罩裁掉。
+    if (outline && !maskContains(outline, point.x, point.y)) continue;
     const region = callout.superRegionName || '';
     const name = callout.regionName || '';
     const side = region === '攻方' ? 'attack' : region === '守方' ? 'defense' : null;
@@ -1325,8 +1334,8 @@ function calloutPoints(mapMeta) {
 
 // 出生点真值：默认朝向下攻方在上（y 小）、守方在下（y 大）。
 // 只取「重生点」，15 张有出生点的地图实测全部满足 d.y > a.y。
-function spawnPoints(mapMeta) {
-  const points = calloutPoints(mapMeta).filter((p) => p.isSpawn);
+function spawnPoints(mapMeta, calib, mask) {
+  const points = calloutPoints(mapMeta, calib, mask).filter((p) => p.isSpawn);
   const attack = points.find((p) => p.side === 'attack') || null;
   const defense = points.find((p) => p.side === 'defense') || null;
   return { attack, defense };
@@ -1477,10 +1486,11 @@ function maskContains(mask, x, y) {
 }
 
 function heatmapPoints(matches, {
-  map = null, mapId = null, subject = null, type = 'kill', mapMeta = null, mask = null,
+  map = null, mapId = null, subject = null, type = 'kill', mapMeta = null, mask = null, calib = null,
 } = {}) {
   if (!subject || !mapMeta) return [];
   const wanted = type === 'death' ? 'death' : 'kill';
+  const fit = calib || mapMeta.worldCalib || null;
   const points = [];
   for (const match of matches || []) {
     if (map && match.map !== map) continue;
@@ -1491,7 +1501,9 @@ function heatmapPoints(matches, {
       const locations = eventLocations(event);
       const source = locations[wanted];
       if (!source) continue;
-      const point = mapPoint(source.x, source.y, mapMeta);
+      // 有标定就走与点位相同的 worldPoint 坐标系，无标定回退旧的 mapPoint。
+      const projected = fit ? worldPoint(source.x, source.y, mapMeta, fit) : null;
+      const point = projected ? orientPoint(projected, mapMeta.orientation) : mapPoint(source.x, source.y, mapMeta);
       if (!point || !maskContains(mask, point.x, point.y)) continue;
       points.push({
         ...point,

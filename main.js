@@ -300,7 +300,9 @@ async function runSmokeTest() {
     checks.noMvalLogin = await mainWindow.webContents.executeJavaScript(`!document.querySelector('#loginModal') && !document.body.textContent.includes('掌上无畏契约') && !document.body.textContent.includes('扫码连接掌瓦')`);
     // 地图分析是二级页：先点开一张地图，热力图只存在于二级页。
     checks.mapDetail = await mainWindow.webContents.executeJavaScript(`(async () => {
-      const card = document.querySelector('.map-analysis-card[data-map]');
+      // 优先打开「亚海悬城」：它有完整的攻守双出生点，便于冒烟核对攻守标注不弄混。
+      const card = document.querySelector('.map-analysis-card[data-map="亚海悬城"]')
+        || document.querySelector('.map-analysis-card[data-map]');
       if (!card) return { opened: false, rows: 0, blocks: 0, animated: false, closed: false };
       card.click();
       await new Promise(r => setTimeout(r, 360));
@@ -356,11 +358,22 @@ async function runSmokeTest() {
         text: el.textContent.trim(),
         top: parseFloat(el.style.top),
       }));
+      const firstLabel = labels[0];
+      const fontFamily = firstLabel ? getComputedStyle(firstLabel).fontFamily : '';
+      const fontSize = firstLabel ? parseFloat(getComputedStyle(firstLabel.querySelector('b') || firstLabel).fontSize) : 0;
+      // 所有点位（含出生）坐标都必须在 0..100%，否则就是标到地图外。
+      const all = [...labels, ...block.querySelectorAll('.heatmap-spawn')];
+      const allInBounds = all.length > 0 && all.every((el) => {
+        const x = parseFloat(el.style.left), y = parseFloat(el.style.top);
+        return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= 100 && y >= 0 && y <= 100;
+      });
       return {
         labels: labels.length,
         zones: [...new Set(labels.map((el) => [...el.classList].find((c) => c.startsWith('zone-'))).filter(Boolean))],
         spawns,
         rotor: Boolean(block.querySelector('.heatmap-rotor')),
+        fontFamily, fontSize, allInBounds,
+        clearFont: /Microsoft YaHei|PingFang|Segoe UI/.test(fontFamily) && fontSize >= 10,
       };
     })()`);
     checks.heatmapFlip = await mainWindow.webContents.executeJavaScript(`(async () => {
@@ -373,21 +386,32 @@ async function runSmokeTest() {
       const before = getComputedStyle(rotor).transform;
       const transition = getComputedStyle(rotor).transitionDuration;
       button.click();
-      await new Promise((r) => setTimeout(r, 700));
+      await new Promise((r) => setTimeout(r, 800));
       const after = getComputedStyle(rotor).transform;
       const flipped = stage.classList.contains('flipped');
       const spawnAfter = [...block.querySelectorAll('.heatmap-spawn')].map((el) => ({ side: el.classList.contains('atk') ? 'attack' : 'defense', top: parseFloat(el.style.top) }));
       const callout = block.querySelector('.heatmap-callout');
       const textTransform = callout ? getComputedStyle(callout).transform : '';
+      // 文字层不得旋转：matrix 的 a/d 必须为 +1（正立），不能是 -1（倒转）。
+      const matrixNums = (textTransform.match(/matrix\\(([^)]+)\\)/) || [])[1]?.split(',').map(Number) || [];
+      const textUpright = matrixNums.length >= 4 ? (matrixNums[0] > 0 && matrixNums[3] > 0) : textTransform === 'none';
+      const calloutsOutsideRotor = !rotor.querySelector('.heatmap-callouts') && Boolean(stage.querySelector('.heatmap-callouts'));
+      // 翻转后出生点 top 必须镜像（1-x）。
+      const spawnsMirrored = spawnBefore.length === spawnAfter.length && spawnBefore.every((s, i) => {
+        const expected = 100 - s.top;
+        return spawnAfter[i].side === s.side && Math.abs(spawnAfter[i].top - expected) < 0.1;
+      });
       const buttonActive = button.classList.contains('active');
-      // 再翻回来，确认可逆且不残留。
+      // 再翻回来，确认可逆且不残留（文字坐标也回到基准）。
       button.click();
-      await new Promise((r) => setTimeout(r, 700));
-      const restored = !stage.classList.contains('flipped') && getComputedStyle(rotor).transform === before;
-      const spawnsStableBefore = spawnBefore.length === spawnAfter.length && spawnBefore.every((s, i) => s.top === spawnAfter[i].top && s.side === spawnAfter[i].side);
-      return { ok: flipped && before !== after && buttonActive && restored && spawnsStableBefore && parseFloat(transition) > 0,
-        before, after, flipped, restored, transition, textTransform,
-        spawnsStableBefore, spawnBefore, spawnAfter };
+      await new Promise((r) => setTimeout(r, 800));
+      // 恢复判定看状态而非合成后的 computed transform（后者在动画末帧会浮点抖动）。
+      // rotor 的最终旋转由 .flipped class 唯一决定，class 去掉就是 0deg。
+      const restored = !stage.classList.contains('flipped') && !button.classList.contains('active');
+      const spawnRestored = [...block.querySelectorAll('.heatmap-spawn')].every((el, i) => Math.abs(parseFloat(el.style.top) - spawnBefore[i].top) < 0.1);
+      return { ok: flipped && before !== after && buttonActive && restored && textUpright && calloutsOutsideRotor && spawnsMirrored && spawnRestored && parseFloat(transition) > 0,
+        before, after, flipped, restored, transition, textTransform, textUpright, calloutsOutsideRotor,
+        spawnsMirrored, spawnRestored, spawnBefore, spawnAfter };
     })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
@@ -1156,6 +1180,7 @@ async function runSmokeTest() {
       && checks.heatmapCallouts?.spawns?.length === 2
       && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'attack' && s.text.includes('攻方')) === true
       && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'defense' && s.text.includes('守方')) === true
+      && checks.heatmapCallouts?.allInBounds === true && checks.heatmapCallouts?.clearFont === true
       && checks.heatmapFlip?.ok === true
       && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
@@ -1318,9 +1343,12 @@ function registerIpc() {
     const assetDir = path.join(__dirname, 'assets');
     let masks = {};
     try { masks = JSON.parse(fs.readFileSync(path.join(assetDir, 'minimap-masks.json'), 'utf8')); } catch { /* 无遮罩时仍可绘制 */ }
+    let calibs = {};
+    try { calibs = JSON.parse(fs.readFileSync(path.join(assetDir, 'world-calib.json'), 'utf8')).maps || {}; } catch { /* 无标定则点位退回保守策略 */ }
     const maps = JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data.map((map) => ({
       ...map,
       minimapMask: masks[map.uuid] || null,
+      worldCalib: calibs[map.uuid] || null,
     }));
     return {
       maps,

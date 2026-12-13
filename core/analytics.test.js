@@ -671,30 +671,51 @@ test('team labels follow the known self team instead of the Blue/Red literal', (
   assert.deepEqual(players.map((p) => p.team), ['我方', '我方', '敌方']);
 });
 
-test('calloutPoints projects official callouts into the heatmap coordinate space', () => {
+test('calloutPoints uses per-map calibration and keeps every point on the map outline', () => {
   const maps = require('../assets/maps.json').data;
+  const calibs = require('../assets/world-calib.json').maps || {};
+  const masks = require('../assets/minimap-masks.json');
+  const withCalib = maps.filter((m) => calibs[m.uuid] && masks[m.uuid]);
+  assert.ok(withCalib.length >= 12, `expected >=12 calibrated maps, got ${withCalib.length}`);
+  let totalChecked = 0;
+  for (const meta of withCalib) {
+    const points = A.calloutPoints(meta, calibs[meta.uuid], masks[meta.uuid]);
+    assert.ok(points.length >= (meta.callouts.length - 2), `${meta.displayName}: too few projected points`);
+    // 核心回归：任何点位都不许落到地图轮廓外的白底上。
+    for (const p of points) {
+      assert.ok(A.maskContains(masks[meta.uuid], p.x, p.y),
+        `${meta.displayName} / ${p.name}: point outside map outline (${p.x.toFixed(3)},${p.y.toFixed(3)})`);
+    }
+    totalChecked += points.length;
+  }
+  assert.ok(totalChecked >= 250, `expected >=250 on-map points, got ${totalChecked}`);
+  // 点位必须与热力点在 same 坐标系：拿同一个官方坐标，比较 callout 与 worldPoint+orient。
   const meta = maps.find((m) => m.displayName === '亚海悬城');
-  assert.ok(meta && meta.callouts.length >= 20);
-  const points = A.calloutPoints(meta);
-  assert.ok(points.length >= 20);
-  assert.ok(points.every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1));
+  const points = A.calloutPoints(meta, calibs[meta.uuid], masks[meta.uuid]);
   assert.ok(points.some((p) => p.name === '部署区'));
   assert.ok(points.some((p) => p.region === 'A区'));
   assert.ok(points.some((p) => p.region === 'B区'));
-  // 每个点都必须与热力点走同一变换：直接拿 callout 坐标对比 mapPoint。
-  for (const callout of meta.callouts.slice(0, 5)) {
-    const expected = A.mapPoint(callout.location.x, callout.location.y, meta);
-    assert.ok(points.some((p) => Math.abs(p.x - expected.x) < 1e-9 && Math.abs(p.y - expected.y) < 1e-9));
-  }
+  const callout = meta.callouts.find((c) => c.regionName === '部署区');
+  const base = A.worldPoint(callout.location.x, callout.location.y, meta, calibs[meta.uuid]);
+  const expected = A.orientPoint(base, meta.orientation);
+  const hit = points.find((p) => p.name === '部署区' && Math.abs(p.x - expected.x) < 1e-9 && Math.abs(p.y - expected.y) < 1e-9);
+  assert.ok(hit, 'callout point must match worldPoint+orientPoint of its official coordinate');
+  // 没有标定就不猜坐标：宁可标不出，也不能用 bounds 自归一化乱标。
+  assert.deepEqual(A.calloutPoints(meta, null, masks[meta.uuid]), []);
   assert.deepEqual(A.calloutPoints(null), []);
 });
 
-test('spawnPoints uses the official 重生点 and keeps attack above defense', () => {
+test('spawnPoints uses the official 重生点 and keeps attack above defense after calibration', () => {
   const maps = require('../assets/maps.json').data;
-  const withSpawns = maps.filter((m) => A.spawnPoints(m).attack && A.spawnPoints(m).defense);
-  assert.ok(withSpawns.length >= 14, `expected >=14 maps with spawn points, got ${withSpawns.length}`);
+  const calibs = require('../assets/world-calib.json').maps || {};
+  const masks = require('../assets/minimap-masks.json');
+  const withSpawns = maps.filter((m) => {
+    const s = A.spawnPoints(m, calibs[m.uuid], masks[m.uuid]);
+    return s.attack && s.defense;
+  });
+  assert.ok(withSpawns.length >= 11, `expected >=11 maps with spawn points, got ${withSpawns.length}`);
   for (const meta of withSpawns) {
-    const { attack, defense } = A.spawnPoints(meta);
+    const { attack, defense } = A.spawnPoints(meta, calibs[meta.uuid], masks[meta.uuid]);
     assert.equal(attack.name, '重生点', `${meta.displayName} attack spawn name`);
     assert.equal(defense.name, '重生点', `${meta.displayName} defense spawn name`);
     // 默认朝向：攻方在上（y 小）、守方在下（y 大）。反转是界面层整体 180°，
@@ -703,7 +724,7 @@ test('spawnPoints uses the official 重生点 and keeps attack above defense', (
   }
   // 裂变峡谷攻方侧还有「桥」，不能被误认成出生点。
   const fracture = maps.find((m) => m.displayName === '裂变峡谷');
-  const spawns = A.spawnPoints(fracture);
+  const spawns = A.spawnPoints(fracture, calibs[fracture.uuid], masks[fracture.uuid]);
   assert.equal(spawns.attack.name, '重生点');
-  assert.ok(spawns.attack.y < 0.1, 'fracture attack spawn should be near top');
+  assert.ok(spawns.attack.y < 0.35 && spawns.attack.y < spawns.defense.y, 'fracture attack spawn should be in the upper half');
 });
