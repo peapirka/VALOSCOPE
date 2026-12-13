@@ -1472,7 +1472,7 @@ function renderDeepDeaths(view) {
     <div class="deep-block">
       <h4>四类死亡 <span>${deaths.total} 次阵亡 · Trade ${deaths.tradeRate === null ? '—' : `${deaths.tradeRate.toFixed(1)}%`}</span></h4>
       ${typeRows || '<p class="deep-empty">缺少队伍信息，无法分类。</p>'}
-      <p class="deep-hint">分类是启发式规则：先看是否被队友换掉，再看是否已是最后一人，最后才按首死距离判定。</p>
+      <p class="deep-hint">分类是启发式规则：先看是否被队友换掉，再看是否已是最后一人，最后按是否首死判定（首死不限距离）。</p>
     </div>
     <div class="deep-block-pair">
       <div class="deep-block"><h4>被什么打死</h4>${weaponRows}</div>

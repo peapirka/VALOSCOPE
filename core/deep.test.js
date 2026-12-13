@@ -234,6 +234,33 @@ test('deathProfile 按规则分出四类死亡', () => {
   assert.ok(d.byOpponent.some((x) => x.agent));
 });
 
+test('deathProfile 首死中远距归对枪失败，坐标近似与非首死不误归', () => {
+  const match = makeMatch();
+  // 16 回合：首死 + 远距 + 没人换；17 回合：首死 + 坐标近似（无法判距）
+  match.killEvents = match.killEvents.concat([
+    ev(16, 'enemy-1', SELF, 10000, { kx: 100, ky: 100, dx: 5000, dy: 100 }),
+    ev(17, 'enemy-1', SELF, 10000, { approx: true }),
+  ]);
+  match.roundLog = match.roundLog.concat([
+    roundRow(16, true, false, 'Eliminated', { deaths: 1 }),
+    roundRow(17, true, false, 'Eliminated', { deaths: 1 }),
+  ]);
+  const d = D.deathProfile(match, opts);
+  const farFirst = d.deaths.find((x) => x.round === 17);
+  assert.equal(farFirst.firstDeath, true);
+  assert.equal(farFirst.traded, false);
+  assert.equal(farFirst.range, '远距');
+  assert.equal(farFirst.type, 'duel');
+  const approxFirst = d.deaths.find((x) => x.round === 18);
+  assert.equal(approxFirst.firstDeath, true);
+  assert.equal(approxFirst.distance, null);
+  assert.equal(approxFirst.type, 'refrag'); // 无距离数据不猜，仍归补位
+  // 非首死的远距阵亡仍是补位，不能被新规则吃掉
+  const farNonFirst = d.deaths.find((x) => x.round === 15);
+  assert.equal(farNonFirst.firstDeath, false);
+  assert.equal(farNonFirst.type, 'refrag');
+});
+
 test('deathProfile 不把击杀者坐标当受害者坐标算距离', () => {
   const match = makeMatch();
   const approx = match.killEvents.find((e) => e.deathApprox);

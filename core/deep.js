@@ -32,7 +32,7 @@ const PHASES = [
 
 const DEATH_TYPES = [
   { key: 'traded', label: '死得值', hint: '被队友换掉', tone: 'good' },
-  { key: 'duel', label: '对枪失败', hint: '首死、近距离对枪', tone: 'bad' },
+  { key: 'duel', label: '对枪失败', hint: '首死对枪（含中远距）', tone: 'bad' },
   { key: 'refrag', label: '补位 / 被压进', hint: '非首死、没有被队友换掉', tone: 'warn' },
   { key: 'wasted', label: '无价值死亡', hint: '残局、时间耗尽或人数已定还去对枪', tone: 'bad' },
   { key: 'unknown', label: '无法判定', hint: '缺队伍或时间信息', tone: 'muted' },
@@ -415,6 +415,8 @@ function diagnose(match, timeline) {
 /**
  * 死因画像：本人每一次阵亡的武器、阶段、距离、是否被换，以及四类死亡归类。
  * 归类是启发式规则（顺序：被换 → 无价值 → 对枪失败 → 补位），界面必须标注「推断」。
+ * 对枪失败只看「首死 + 有距离数据」，不设距离上限（中远距被点掉也算主动接战）；
+ * 坐标近似（distance 为 null）无法判定距离时不归这一类，仍算补位。
  */
 function deathProfile(match, opts = {}) {
   const subject = subjectOf(match);
@@ -470,7 +472,7 @@ function deathProfile(match, opts = {}) {
         // 或者人数落后两人以上且已经打到首杀后 50 秒还在换血。
         if (aliveBefore.ours <= 1 || (aliveBefore.theirs - aliveBefore.ours >= 2 && rel !== null && rel >= LATE_CONTACT_MS)) {
           type = 'wasted';
-        } else if (isFirstDeath && distance !== null && distance <= CLOSE_RANGE) {
+        } else if (isFirstDeath && distance !== null) {
           type = 'duel';
         } else {
           type = 'refrag';

@@ -385,6 +385,9 @@ async function runSmokeTest() {
       const stage = block.querySelector('.heatmap-stage');
       const rotor = block.querySelector('.heatmap-rotor');
       const spawnBefore = [...block.querySelectorAll('.heatmap-spawn')].map((el) => ({ side: el.classList.contains('atk') ? 'attack' : 'defense', top: parseFloat(el.style.top) }));
+      // 翻转是否生效一律看 class（确定性）；computed transform 在禁用 GPU 的冒烟环境里
+      // 首帧可能还没合成，读到单位矩阵会造成「before===after」假阴性。
+      const beforeFlipped = stage.classList.contains('flipped');
       const before = getComputedStyle(rotor).transform;
       const transition = getComputedStyle(rotor).transitionDuration;
       button.click();
@@ -411,15 +414,13 @@ async function runSmokeTest() {
       // rotor 的最终旋转由 .flipped class 唯一决定，class 去掉就是 0deg。
       const restored = !stage.classList.contains('flipped') && !button.classList.contains('active');
       const spawnRestored = [...block.querySelectorAll('.heatmap-spawn')].every((el, i) => Math.abs(parseFloat(el.style.top) - spawnBefore[i].top) < 0.1);
-      return { ok: flipped && before !== after && buttonActive && restored && textUpright && calloutsOutsideRotor && spawnsMirrored && spawnRestored && parseFloat(transition) > 0,
-        before, after, flipped, restored, transition, textTransform, textUpright, calloutsOutsideRotor,
+      return { ok: flipped && !beforeFlipped && buttonActive && restored && textUpright && calloutsOutsideRotor && spawnsMirrored && spawnRestored && parseFloat(transition) > 0,
+        beforeFlipped, before, after, flipped, restored, transition, textTransform, textUpright, calloutsOutsideRotor,
         spawnsMirrored, spawnRestored, spawnBefore, spawnAfter };
     })()`);
     // 界面缩放不得挪动点位锚点：切换 font-scale 后，圆点 <i> 的屏幕中心必须原地不动。
     // 旧版 label 是 flex 整体 translate(-50%,-50%)，字号一变整块变宽、圆点跟着漂。
     checks.heatmapScaleStable = await mainWindow.webContents.executeJavaScript(`(async () => {
-      // 同上：入场动画会让整页位移，必须在动画结束后再测点位相对 stage 的坐标。
-      await new Promise((r) => setTimeout(r, 380));
       const stage = document.querySelector('#mapDetailView .heatmap-stage');
       const callout = stage?.querySelector('.heatmap-callout i');
       if (!callout) return { ok: false, reason: 'no callout dot' };
@@ -429,20 +430,30 @@ async function runSmokeTest() {
         const s = stage.getBoundingClientRect();
         return { x: +(r.x + r.width / 2 - s.x).toFixed(2), y: +(r.y + r.height / 2 - s.y).toFixed(2) };
       };
+      // 上游翻转检查刚把点位翻回，镜像动画（.55s）未落定时位置还在过渡。
+      // 轮询到连续两帧坐标一致再取基准，固定等待在慢帧下仍会读到中间值。
+      const settle = async () => {
+        let prev = rel();
+        for (let i = 0; i < 40; i += 1) {
+          await new Promise(r => setTimeout(r, 50));
+          const cur = rel();
+          if (Math.hypot(cur.x - prev.x, cur.y - prev.y) < 0.2) return cur;
+          prev = cur;
+        }
+        return prev;
+      };
+      const base = await settle();
       const saved = document.body.style.getPropertyValue('--font-scale');
       const hadInline = document.body.style.hasPropertyValue ? document.body.style.hasPropertyValue('--font-scale') : Boolean(saved);
       document.body.style.setProperty('--font-scale', '0.9');
-      await new Promise(r => setTimeout(r, 120));
       const small = rel();
       document.body.style.setProperty('--font-scale', '1.25');
-      await new Promise(r => setTimeout(r, 120));
       const large = rel();
       // 恢复：内联的删掉（交回 body class 控制），本来没有内联就别留。
       if (hadInline) document.body.style.setProperty('--font-scale', saved);
       else document.body.style.removeProperty('--font-scale');
-      await new Promise(r => setTimeout(r, 120));
       const drift = Math.hypot(large.x - small.x, large.y - small.y);
-      return { ok: drift < 0.5, drift: +drift.toFixed(2), small, large };
+      return { ok: drift < 0.5 && Boolean(base), drift: +drift.toFixed(2), small, large, base };
     })()`);
     // 热力强度按场次归一化：无论样本多少，高亮像素都不能铺满整张图。
     checks.heatmapIntensity = await mainWindow.webContents.executeJavaScript(`(() => {
