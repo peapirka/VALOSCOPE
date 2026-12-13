@@ -695,14 +695,53 @@ test('calloutPoints uses per-map calibration and keeps every point on the map ou
   assert.ok(points.some((p) => p.name === '部署区'));
   assert.ok(points.some((p) => p.region === 'A区'));
   assert.ok(points.some((p) => p.region === 'B区'));
+  // 不传黄点时，点位必须走 worldPoint+orientPoint（和热力点同坐标系）。
+  const plain = A.calloutPoints(meta, calibs[meta.uuid], masks[meta.uuid], []);
   const callout = meta.callouts.find((c) => c.regionName === '部署区');
   const base = A.worldPoint(callout.location.x, callout.location.y, meta, calibs[meta.uuid]);
   const expected = A.orientPoint(base, meta.orientation);
-  const hit = points.find((p) => p.name === '部署区' && Math.abs(p.x - expected.x) < 1e-9 && Math.abs(p.y - expected.y) < 1e-9);
+  const hit = plain.find((p) => p.name === '部署区' && Math.abs(p.x - expected.x) < 1e-9 && Math.abs(p.y - expected.y) < 1e-9);
   assert.ok(hit, 'callout point must match worldPoint+orientPoint of its official coordinate');
   // 没有标定就不猜坐标：宁可标不出，也不能用 bounds 自归一化乱标。
   assert.deepEqual(A.calloutPoints(meta, null, masks[meta.uuid]), []);
   assert.deepEqual(A.calloutPoints(null), []);
+});
+
+test('deploy zones snap to the pixel-true yellow sites, one-to-one, without moving other callouts or spawns', () => {
+  const maps = require('../assets/maps.json').data;
+  const calibs = require('../assets/world-calib.json').maps || {};
+  const masks = require('../assets/minimap-masks.json');
+  const siteData = require('../assets/site-markers.json').maps || {};
+  const withSites = maps.filter((m) => siteData[m.uuid] && calibs[m.uuid] && masks[m.uuid]);
+  assert.ok(withSites.length >= 12, `expected >=12 maps with site markers, got ${withSites.length}`);
+  for (const meta of withSites) {
+    const sites = siteData[meta.uuid];
+    const snapped = A.calloutPoints(meta, calibs[meta.uuid], masks[meta.uuid], sites);
+    const plain = A.calloutPoints(meta, calibs[meta.uuid], masks[meta.uuid], []);
+    const deploy = snapped.filter((p) => p.name === '部署区');
+    const deployCallouts = (meta.callouts || []).filter((c) => c.regionName === '部署区').length;
+    assert.equal(deploy.length, deployCallouts, `${meta.displayName}: deploy count must equal deploy callout count`);
+    assert.ok(sites.length >= deployCallouts, `${meta.displayName}: fewer yellow sites than deploy zones`);
+    // 每个部署区都必须精确落在一个黄点上（base 经 orientPoint 到渲染坐标），且互不重复。
+    const expectedSites = sites.map((s) => A.orientPoint(s, meta.orientation));
+    const usedSite = new Set();
+    for (const d of deploy) {
+      assert.equal(d.siteSnapped, true, `${meta.displayName}: deploy must be snapped`);
+      let matched = -1;
+      expectedSites.forEach((s, i) => { if (Math.abs(s.x - d.x) < 1e-9 && Math.abs(s.y - d.y) < 1e-9) matched = i; });
+      assert.ok(matched >= 0, `${meta.displayName}: deploy not on a yellow site (${d.x.toFixed(3)},${d.y.toFixed(3)})`);
+      assert.ok(!usedSite.has(matched), `${meta.displayName}: two deploys snapped to same site`);
+      usedSite.add(matched);
+    }
+    // 非部署区点位、出生点不受吸附影响：数量与坐标都和未吸附版一致。
+    const othersSnapped = snapped.filter((p) => p.name !== '部署区');
+    const othersPlain = plain.filter((p) => p.name !== '部署区');
+    assert.equal(othersSnapped.length, othersPlain.length, `${meta.displayName}: other callouts changed count`);
+    for (let i = 0; i < othersPlain.length; i++) {
+      assert.ok(Math.abs(othersSnapped[i].x - othersPlain[i].x) < 1e-9 && Math.abs(othersSnapped[i].y - othersPlain[i].y) < 1e-9,
+        `${meta.displayName}: ${othersPlain[i].name} must not move on snap`);
+    }
+  }
 });
 
 test('spawnPoints uses the official 重生点 and keeps attack above defense after calibration', () => {

@@ -413,6 +413,33 @@ async function runSmokeTest() {
         before, after, flipped, restored, transition, textTransform, textUpright, calloutsOutsideRotor,
         spawnsMirrored, spawnRestored, spawnBefore, spawnAfter };
     })()`);
+    // 界面缩放不得挪动点位锚点：切换 font-scale 后，圆点 <i> 的屏幕中心必须原地不动。
+    // 旧版 label 是 flex 整体 translate(-50%,-50%)，字号一变整块变宽、圆点跟着漂。
+    checks.heatmapScaleStable = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const stage = document.querySelector('#mapDetailView .heatmap-stage');
+      const callout = stage?.querySelector('.heatmap-callout i');
+      if (!callout) return { ok: false, reason: 'no callout dot' };
+      // 用相对 stage 的坐标：整页字号变化会让详情区垂直位移，但点位相对底图不能动。
+      const rel = () => {
+        const r = callout.getBoundingClientRect();
+        const s = stage.getBoundingClientRect();
+        return { x: +(r.x + r.width / 2 - s.x).toFixed(2), y: +(r.y + r.height / 2 - s.y).toFixed(2) };
+      };
+      const saved = document.body.style.getPropertyValue('--font-scale');
+      const hadInline = document.body.style.hasPropertyValue ? document.body.style.hasPropertyValue('--font-scale') : Boolean(saved);
+      document.body.style.setProperty('--font-scale', '0.9');
+      await new Promise(r => setTimeout(r, 120));
+      const small = rel();
+      document.body.style.setProperty('--font-scale', '1.25');
+      await new Promise(r => setTimeout(r, 120));
+      const large = rel();
+      // 恢复：内联的删掉（交回 body class 控制），本来没有内联就别留。
+      if (hadInline) document.body.style.setProperty('--font-scale', saved);
+      else document.body.style.removeProperty('--font-scale');
+      await new Promise(r => setTimeout(r, 120));
+      const drift = Math.hypot(large.x - small.x, large.y - small.y);
+      return { ok: drift < 0.5, drift: +drift.toFixed(2), small, large };
+    })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
     await mainWindow.webContents.capturePage();
@@ -1181,7 +1208,7 @@ async function runSmokeTest() {
       && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'attack' && s.text.includes('攻方')) === true
       && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'defense' && s.text.includes('守方')) === true
       && checks.heatmapCallouts?.allInBounds === true && checks.heatmapCallouts?.clearFont === true
-      && checks.heatmapFlip?.ok === true
+      && checks.heatmapFlip?.ok === true && checks.heatmapScaleStable?.ok === true
       && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true
@@ -1345,10 +1372,13 @@ function registerIpc() {
     try { masks = JSON.parse(fs.readFileSync(path.join(assetDir, 'minimap-masks.json'), 'utf8')); } catch { /* 无遮罩时仍可绘制 */ }
     let calibs = {};
     try { calibs = JSON.parse(fs.readFileSync(path.join(assetDir, 'world-calib.json'), 'utf8')).maps || {}; } catch { /* 无标定则点位退回保守策略 */ }
+    let sites = {};
+    try { sites = JSON.parse(fs.readFileSync(path.join(assetDir, 'site-markers.json'), 'utf8')).maps || {}; } catch { /* 无黄点则部署区退回投影 */ }
     const maps = JSON.parse(fs.readFileSync(path.join(assetDir, 'maps.json'), 'utf8')).data.map((map) => ({
       ...map,
       minimapMask: masks[map.uuid] || null,
       worldCalib: calibs[map.uuid] || null,
+      siteMarkers: sites[map.uuid] || null,
     }));
     return {
       maps,

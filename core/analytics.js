@@ -1302,24 +1302,66 @@ function rankLabel(tier) {
 // 所以点位标签与热力点必然对齐，不做任何手工偏移或猜测。
 // 每张图的「攻方/守方」出生点取 regionName==='重生点' 的官方 callout：
 // 裂变峡谷在攻方侧还多一个「桥」，直接取第一个会把攻方判成桥而不是出生点。
-function calloutPoints(mapMeta, calib, mask) {
+function calloutPoints(mapMeta, calib, mask, sites) {
   if (!mapMeta || !Array.isArray(mapMeta.callouts) || !mapMeta.callouts.length) return [];
   const fit = calib || mapMeta.worldCalib || null;
   const outline = mask === undefined ? (mapMeta.minimapMask || null) : mask;
+  // 官方 displayIcon 上黄色部署区（spike site）的像素质心，base 坐标系。
+  // 逐图标定能把点位投到「地图轮廓内」，但那是弱约束：落在灰区不等于落在正确位置，
+  // 实测深海明珠部署区偏离黄点 0.15+、盐海矿镇 0.12。黄点是像素级真值，
+  // 用它把部署区吸附到正确包点；其余点位、攻守出生点仍走标定投影，不受影响。
+  const siteList = sites === undefined ? (mapMeta.siteMarkers || null) : sites;
+
+  // 先收集部署区候选：世界投影(base) + 对应 callout 索引，后面做一对一最近邻匹配。
+  const siteCandidates = [];
+  for (let i = 0; i < mapMeta.callouts.length; i++) {
+    const callout = mapMeta.callouts[i];
+    if (!callout || callout.regionName !== '部署区' || !callout.location) continue;
+    const base = fit ? worldPoint(callout.location.x, callout.location.y, mapMeta, fit) : null;
+    if (!base) continue;
+    siteCandidates.push({ i, base });
+  }
+  // 一对一贪心：按「投影→最近黄点」距离升序分配，避免两个部署区抢同一个包点。
+  const siteAssign = new Map();
+  if (siteList && Array.isArray(siteList) && siteList.length) {
+    const pairs = [];
+    for (const cand of siteCandidates) {
+      siteList.forEach((site, si) => {
+        const d = Math.hypot(cand.base.x - site.x, cand.base.y - site.y);
+        pairs.push({ i: cand.i, si, d });
+      });
+    }
+    pairs.sort((a, b) => a.d - b.d);
+    const usedI = new Set();
+    const usedS = new Set();
+    for (const pair of pairs) {
+      if (usedI.has(pair.i) || usedS.has(pair.si)) continue;
+      usedI.add(pair.i);
+      usedS.add(pair.si);
+      siteAssign.set(pair.i, siteList[pair.si]);
+    }
+  }
+
   const points = [];
   const seen = new Set();
-  for (const callout of mapMeta.callouts) {
+  for (let i = 0; i < mapMeta.callouts.length; i++) {
+    const callout = mapMeta.callouts[i];
     const loc = callout && callout.location;
     if (!loc) continue;
     // 走 worldPoint（官方 multiplier + 逐图标定 + 朝向旋转），和热力点同一坐标系。
     // 不能再走 mapBounds 自归一化：那会把点位按包围盒铺满画布，边缘点位飞出地图轮廓。
     // 没有标定就不猜坐标，直接跳过，宁可少标也不乱标。
-    const base = fit ? worldPoint(loc.x, loc.y, mapMeta, fit) : null;
+    let base = fit ? worldPoint(loc.x, loc.y, mapMeta, fit) : null;
     if (!base) continue;
+    // 部署区吸附：显示位置用黄点真值（base 坐标），再经 orientPoint 转到渲染坐标。
+    // 吸附失败（无黄点数据）时退回原投影，保证功能不退化。
+    const snapped = siteAssign.get(i);
+    if (snapped) base = { x: snapped.x, y: snapped.y };
     const point = orientPoint(base, mapMeta.orientation);
     if (!point) continue;
     // 官方 callouts 也可能落在不可走区（少数图有 1 个越界点），用遮罩裁掉。
-    if (outline && !maskContains(outline, point.x, point.y)) continue;
+    // 但吸附到黄点的部署区是地面真值，不能被轮廓裁掉（黄点本身就在可走区内）。
+    if (outline && !snapped && !maskContains(outline, point.x, point.y)) continue;
     const region = callout.superRegionName || '';
     const name = callout.regionName || '';
     const side = region === '攻方' ? 'attack' : region === '守方' ? 'defense' : null;
@@ -1327,7 +1369,7 @@ function calloutPoints(mapMeta, calib, mask) {
     const key = `${name}|${point.x.toFixed(3)}|${point.y.toFixed(3)}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    points.push({ name, region, x: point.x, y: point.y, side, isSpawn });
+    points.push({ name, region, x: point.x, y: point.y, side, isSpawn, siteSnapped: Boolean(snapped) });
   }
   return points;
 }
