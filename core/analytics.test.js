@@ -511,6 +511,55 @@ test('heatmapPoints maps kill and death events with map multipliers', () => {
   assert.equal(A.heatmapPoints(matches, { map: '亚海悬城', subject: 'me', type: 'kill', mapMeta: null }).length, 0);
 });
 
+test('heatmapDensity is match-count invariant and weights event share', () => {
+  const size = 64;
+  const radius = 4;
+  const base = [
+    { x: 0.25, y: 0.25, matchId: 'a' },
+    { x: 0.25, y: 0.25, matchId: 'a' },
+    { x: 0.25, y: 0.25, matchId: 'a' },
+    { x: 0.75, y: 0.75, matchId: 'a' },
+  ];
+  const one = A.heatmapDensity(base, size, radius);
+  // 同一分布复制到 12 场：每场归一化后求平均，逐像素必须一致。
+  const many = [];
+  for (let i = 0; i < 12; i += 1) for (const p of base) many.push({ ...p, matchId: `m${i}` });
+  const twelve = A.heatmapDensity(many, size, radius);
+  let maxDiff = 0;
+  for (let i = 0; i < one.length; i += 1) maxDiff = Math.max(maxDiff, Math.abs(one[i] - twelve[i]));
+  assert.ok(maxDiff < 1e-6, `density must not scale with match count, diff=${maxDiff}`);
+  // 3:1 的事件占比必须读出冷热差，少数位置仍可见。
+  const hot = 16 * size + 16;
+  const cold = 48 * size + 48;
+  assert.ok(one[hot] > one[cold], 'more events at a spot must read hotter');
+  assert.ok(one[cold] > 0, 'minority spot stays visible');
+  assert.equal(one[0], 0, 'far corner stays cold');
+  assert.deepEqual([...A.heatmapDensity([], 8, 2)], new Array(64).fill(0));
+});
+
+test('heatmapDensity does not saturate across 100 matches', () => {
+  const size = 64;
+  const radius = 4;
+  const points = [];
+  for (let m = 0; m < 100; m += 1) {
+    for (let k = 0; k < 20; k += 1) {
+      const seed = (m * 37 + k * 17) % 101;
+      const clustered = k < 12; // 每场 12 点聚集、8 点分散，模拟真实打法的热点
+      points.push({
+        x: clustered ? 0.28 + (seed / 101) * 0.08 : 0.08 + (seed / 101) * 0.84,
+        y: clustered ? 0.28 + (((seed * 13) % 101) / 101) * 0.08 : 0.08 + (((seed * 13) % 101) / 101) * 0.84,
+        matchId: `m${m}`,
+      });
+    }
+  }
+  const field = A.heatmapDensity(points, size, radius);
+  let hotPixels = 0;
+  for (const v of field) if (v > 0.6) hotPixels += 1;
+  const ratio = hotPixels / field.length;
+  assert.ok(ratio < 0.05, `saturated pixels ${(ratio * 100).toFixed(1)}% must stay low`);
+  assert.ok(field.some((v) => v > 0.3), 'hotspots must still stand out');
+});
+
 test('normalizeMatch keeps locally stored kill events for heatmaps', () => {
   const match = A.normalizeMatch({ battle_id: 'k1', killEvents: [{ killer: 'me', x: 1, y: 2 }], subject: 'me' });
   assert.equal(match.subject, 'me');

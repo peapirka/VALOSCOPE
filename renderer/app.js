@@ -718,6 +718,9 @@ const HEAT_STOPS = {
   kill: [[0, 255, 255, 255], [0.18, 56, 189, 248], [0.42, 74, 222, 128], [0.68, 250, 204, 21], [1, 244, 63, 94]],
   death: [[0, 255, 255, 255], [0.18, 129, 140, 248], [0.42, 167, 139, 250], [0.68, 56, 189, 248], [1, 244, 114, 182]],
 };
+// 跨场平均后，稳定热点的密度接近 1，分布分散时峰值通常只有 0.2~0.4。
+// 用 0.32 作满色标度：既能拉开色阶，又不会把「每场位置都不同」误报成热点。
+const HEAT_DENSITY_SCALE = 0.32;
 
 function drawHeatmap(canvas, points, type) {
   if (!canvas) return;
@@ -726,30 +729,15 @@ function drawHeatmap(canvas, points, type) {
   const size = canvas.width;
   ctx.clearRect(0, 0, size, size);
   if (!points.length) return;
-  const layer = document.createElement('canvas');
-  layer.width = size;
-  layer.height = size;
-  const lctx = layer.getContext('2d');
+  // 密度场由 core 计算：每场各自归一化后跨场平均，场次数不再把热力顶满。
   const radius = size * 0.055;
-  for (const point of points) {
-    const x = point.x * size;
-    const y = point.y * size;
-    const gradient = lctx.createRadialGradient(x, y, 0, x, y, radius);
-    gradient.addColorStop(0, 'rgba(255,255,255,0.72)');
-    gradient.addColorStop(0.45, 'rgba(255,255,255,0.28)');
-    gradient.addColorStop(1, 'rgba(255,255,255,0)');
-    lctx.globalCompositeOperation = 'lighter';
-    lctx.fillStyle = gradient;
-    lctx.beginPath();
-    lctx.arc(x, y, radius, 0, Math.PI * 2);
-    lctx.fill();
-  }
-  const image = lctx.getImageData(0, 0, size, size);
+  const density = A.heatmapDensity(points, size, radius);
+  const image = ctx.createImageData(size, size);
   const stops = HEAT_STOPS[type] || HEAT_STOPS.kill;
-  for (let i = 0; i < image.data.length; i += 4) {
-    const alpha = image.data[i + 3];
-    if (!alpha) continue;
-    const t = Math.min(1, alpha / 210);
+  for (let i = 0; i < density.length; i += 1) {
+    const d = density[i];
+    if (d <= 0.015) continue;
+    const t = Math.min(1, d / HEAT_DENSITY_SCALE);
     let lo = stops[0];
     let hi = stops[stops.length - 1];
     for (let s = 1; s < stops.length; s += 1) {
@@ -757,10 +745,11 @@ function drawHeatmap(canvas, points, type) {
     }
     const span = hi[0] - lo[0] || 1;
     const ratio = (t - lo[0]) / span;
-    image.data[i] = Math.round(lo[1] + (hi[1] - lo[1]) * ratio);
-    image.data[i + 1] = Math.round(lo[2] + (hi[2] - lo[2]) * ratio);
-    image.data[i + 2] = Math.round(lo[3] + (hi[3] - lo[3]) * ratio);
-    image.data[i + 3] = Math.min(225, Math.round(alpha * 0.94));
+    const j = i * 4;
+    image.data[j] = Math.round(lo[1] + (hi[1] - lo[1]) * ratio);
+    image.data[j + 1] = Math.round(lo[2] + (hi[2] - lo[2]) * ratio);
+    image.data[j + 2] = Math.round(lo[3] + (hi[3] - lo[3]) * ratio);
+    image.data[j + 3] = Math.round(225 * Math.pow(t, 0.72));
   }
   ctx.putImageData(image, 0, 0);
 }

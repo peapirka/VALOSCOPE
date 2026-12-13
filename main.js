@@ -440,6 +440,46 @@ async function runSmokeTest() {
       const drift = Math.hypot(large.x - small.x, large.y - small.y);
       return { ok: drift < 0.5, drift: +drift.toFixed(2), small, large };
     })()`);
+    // 热力强度按场次归一化：无论样本多少，高亮像素都不能铺满整张图。
+    checks.heatmapIntensity = await mainWindow.webContents.executeJavaScript(`(() => {
+      const canvas = document.querySelector('#mapDetailView .heatmap-canvas');
+      if (!canvas) return { ok: false, reason: 'no canvas' };
+      const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+      let painted = 0, hot = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if (data[i] > 10) painted += 1;
+        if (data[i] > 200) hot += 1;
+      }
+      const total = data.length / 4;
+      const paintedRatio = +(painted / total).toFixed(4);
+      const hotRatio = +(hot / total).toFixed(4);
+      return { ok: paintedRatio > 0.01 && hotRatio < 0.3, paintedRatio, hotRatio };
+    })()`);
+    // 浅色主题只换暗底与混合方式，热力色表本身必须与深色逐像素一致。
+    checks.heatmapThemeLook = await mainWindow.webContents.executeJavaScript(`(() => {
+      const stage = document.querySelector('#mapDetailView .heatmap-stage');
+      const canvas = stage?.querySelector('.heatmap-canvas');
+      if (!stage || !canvas) return { ok: false, reason: 'no stage' };
+      const colors = () => {
+        const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        let best = -1, rgb = [0, 0, 0];
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] > best) { best = data[i + 3]; rgb = [data[i], data[i + 1], data[i + 2]]; }
+        }
+        return rgb;
+      };
+      const saved = document.body.classList.contains('theme-light') ? 'theme-light' : 'theme-dark';
+      const apply = (cls) => { document.body.classList.remove('theme-light', 'theme-dark'); document.body.classList.add(cls); };
+      apply('theme-dark');
+      const dark = { bg: getComputedStyle(stage).backgroundColor, blend: getComputedStyle(canvas).mixBlendMode, rgb: colors() };
+      apply('theme-light');
+      const light = { bg: getComputedStyle(stage).backgroundColor, blend: getComputedStyle(canvas).mixBlendMode, rgb: colors() };
+      apply(saved);
+      const darkBg = dark.bg === 'rgb(12, 18, 28)';
+      const lightBg = light.bg === 'rgb(12, 18, 28)';
+      const sameColors = dark.rgb.every((v, i) => v === light.rgb[i]);
+      return { ok: darkBg && lightBg && light.blend === 'screen' && sameColors, dark, light, darkBg, lightBg, sameColors };
+    })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
     await mainWindow.webContents.capturePage();
@@ -1209,6 +1249,7 @@ async function runSmokeTest() {
       && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'defense' && s.text.includes('守方')) === true
       && checks.heatmapCallouts?.allInBounds === true && checks.heatmapCallouts?.clearFont === true
       && checks.heatmapFlip?.ok === true && checks.heatmapScaleStable?.ok === true
+      && checks.heatmapIntensity?.ok === true && checks.heatmapThemeLook?.ok === true
       && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true

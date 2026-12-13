@@ -1558,6 +1558,60 @@ function heatmapPoints(matches, {
   return points;
 }
 
+// 热力密度场：每场对局各自归一化后跨场求平均。
+// 不能把所有事件的核直接相加——打 100 张图时叠加值会全顶到上限，整张地图被铺满，
+// 只剩「这里发生过事件」而失去「哪里更集中」的区分度。
+// 口径：按 matchId 分组，组内高斯核累加后除以组内峰值（每场最高密度恒为 1），
+// 再对全场求平均。于是密度只反映「平均单场在此处的相对集中度」，与场次数无关；
+// 组内某点事件越多，其相对占比越高，天然实现按击杀/死亡占比加权。
+function heatmapDensity(points, size, radius) {
+  const width = Math.max(1, Math.floor(Number(size) || 0));
+  const field = new Float32Array(width * width);
+  const r = Number(radius);
+  if (!Array.isArray(points) || !points.length || !Number.isFinite(r) || r <= 0) return field;
+  const groups = new Map();
+  for (const p of points) {
+    if (!p || !Number.isFinite(Number(p.x)) || !Number.isFinite(Number(p.y))) continue;
+    const key = p.matchId == null ? '_' : String(p.matchId);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  }
+  if (!groups.size) return field;
+  const r2 = r * r;
+  const sigma2 = (r * 0.5) ** 2;
+  const edge = Math.exp(-r2 / (2 * sigma2));
+  const norm = 1 - edge;
+  for (const group of groups.values()) {
+    const local = new Float32Array(width * width);
+    for (const p of group) {
+      const px = Number(p.x) * width;
+      const py = Number(p.y) * width;
+      const x0 = Math.max(0, Math.floor(px - r));
+      const x1 = Math.min(width - 1, Math.ceil(px + r));
+      const y0 = Math.max(0, Math.floor(py - r));
+      const y1 = Math.min(width - 1, Math.ceil(py + r));
+      for (let y = y0; y <= y1; y += 1) {
+        const dy = y - py;
+        for (let x = x0; x <= x1; x += 1) {
+          const dx = x - px;
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= r2) continue;
+          local[y * width + x] += (Math.exp(-d2 / (2 * sigma2)) - edge) / norm;
+        }
+      }
+    }
+    let peak = 0;
+    for (let i = 0; i < local.length; i += 1) if (local[i] > peak) peak = local[i];
+    if (peak > 0) {
+      const inv = 1 / peak;
+      for (let i = 0; i < local.length; i += 1) field[i] += local[i] * inv;
+    }
+  }
+  const invGroups = 1 / groups.size;
+  for (let i = 0; i < field.length; i += 1) field[i] *= invGroups;
+  return field;
+}
+
 // 从逐回合击杀事件聚合本人武器击杀数，作为 GetWeapon 失败时的兜底。
 // events[].weaponId 是 valorant-api 的武器 uuid，weaponNames 是 uuid→中文名映射。
 // rounds 传本批事件覆盖的回合数（不是整场回合数，避免只抓到 12 回合却按 24 回合算 KPR）。
@@ -1969,7 +2023,7 @@ const analytics = {
   parseStartedAt, isoStartedAt, normalizeMode, normalizeScoreboard,
   estimateAcs, estimateAdr, estimateKast, performanceRating, seasonForStartedAt, seasonLabel,
   registerSeasonLabels, shortSeasonName, validAcs, validKast, collectWeaponStats,
-  eventLocations, mapBounds, mapPoint, orientPoint, worldPoint, heatmapPoints, maskContains,
+  eventLocations, mapBounds, mapPoint, orientPoint, worldPoint, heatmapPoints, heatmapDensity, maskContains,
   calloutPoints, spawnPoints,
   recentPositionModel, stabilityModel, kastPoint, POSITION_WEIGHTS, POSITION_BENCH,
   SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
