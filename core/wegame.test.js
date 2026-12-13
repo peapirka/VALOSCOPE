@@ -33,6 +33,10 @@ test('parses a season report without inventing missing values', () => {
   assert.equal(row.winrate, 58);
   assert.equal(row.acs, 231);
   assert.equal(row.kda, 1.34);
+  // 只给 KDA 时绝不把 KDA 当 KD：KD 需要击杀与死亡总数，缺了就留 null。
+  assert.equal(row.kd, null);
+  assert.equal(row.killsTotal, null);
+  assert.equal(row.deathsTotal, null);
   assert.equal(row.headshotRate, 32);
   assert.equal(row.kast, 76);
   assert.equal(row.rankTier, 21);
@@ -492,4 +496,43 @@ test('scoreboardFromDetail keeps unknown agents honest when the uuid is missing 
   ], { roundsWon: 1, roundsLost: 0 }, 'me', new Map());
   assert.equal(board[0].agent, '未知英雄');
   assert.equal(board[0].team, '我方');
+});
+
+test('season KD is kills divided by deaths, never the KDA value', () => {
+  // WeGame 赛幕汇总的两个来源：stats.statsKda 与 overview.kda，都是 KDA。
+  // KD 必须用击杀/死亡总数相除；只有总数拿不到时才留 null。
+  const withTotals = parseSeasonReport({
+    season: {
+      stats: { gamenum: 10, winnum: 4, winrate: 40, scoreAvg: 326, statsKills: 176, statsDeaths: 112 },
+      overview: { kda: 1.565 },
+    },
+  }, { sid: 'a6' });
+  assert.equal(withTotals.kda, 1.565);
+  assert.equal(withTotals.killsTotal, 176);
+  assert.equal(withTotals.deathsTotal, 112);
+  assert.equal(withTotals.kd, 1.571);
+
+  const onlyKda = parseSeasonReport({
+    season: { stats: { gamenum: 10, statsKda: 1.565 }, overview: {} },
+  }, { sid: 'a6' });
+  assert.equal(onlyKda.kda, 1.565);
+  assert.equal(onlyKda.kd, null, '只有 KDA 时 KD 必须留空，不能拿 KDA 冒充');
+});
+
+test('career KD divides summed kills by summed deaths instead of averaging ratios', () => {
+  const { summarizeCareerSeasons } = require('./wegame');
+  const total = summarizeCareerSeasons([
+    { games: 10, wins: 4, kda: 1.565, killsTotal: 176, deathsTotal: 112 },
+    { games: 30, wins: 15, kda: 0.9, killsTotal: 300, deathsTotal: 400 },
+  ]);
+  assert.equal(total.games, 40);
+  // 176+300 / 112+400 = 476/512 = 0.9297，比逐幕比率取平均更接近真值。
+  assert.ok(Math.abs(total.kd - 476 / 512) < 1e-9);
+  assert.equal(total.killsTotal, 476);
+  assert.equal(total.deathsTotal, 512);
+
+  const noTotals = summarizeCareerSeasons([
+    { games: 10, wins: 4, kda: 1.565 },
+  ]);
+  assert.equal(noTotals.kd, null);
 });

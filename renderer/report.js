@@ -330,7 +330,7 @@
     // ===== 跨赛幕走势：优先用 WeGame 全赛幕真值，覆盖所有赛幕 =====
     const careerPoints = careerSeasons.slice().reverse();
     const fromCareer = (metric) => careerPoints.map((row) => {
-      const keyMap = { acs: 'acs', adr: 'damageAvg', kast: 'kast', hs: 'headshotRate', kd: 'kda' };
+      const keyMap = { acs: 'acs', adr: 'damageAvg', kast: 'kast', hs: 'headshotRate', kd: 'kd', kda: 'kda' };
       const raw = row[keyMap[metric]];
       const value = raw === null || raw === undefined || raw === '' ? null : Number(raw);
       return {

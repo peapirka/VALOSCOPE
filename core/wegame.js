@@ -645,6 +645,24 @@ function parseSeasonReport(raw, meta = {}) {
     ? (winrateRaw > 1 ? winrateRaw : winrateRaw * 100)
     : (games && winsKnown ? (wins / games) * 100 : null));
   const hsRaw = nullable(overview.head_shot_rate);
+  // KD 与 KDA 是两件事：KDA=（击杀+助攻）÷死亡，KD=击杀÷死亡。
+  // WeGame 赛幕汇总直接给的是 KDA（overview.kda / stats.statsKda），
+  // 算 KD 还需要击杀与死亡的总数。对局详情里这套命名是 statsKills/statsDeaths，
+  // 赛季汇总若同样带总数就直接除出真值；没有就留 null，绝不拿 KDA 冒充 KD。
+  const totalOf = (...keys) => {
+    for (const key of keys) {
+      const value = stats[key] ?? overview[key];
+      if (value === undefined || value === null || value === '') continue;
+      const parsed = Number(value);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  };
+  const killsTotal = totalOf('statsKills', 'totalKills', 'killCount', 'killNum', 'kills', 'statsKill');
+  const deathsTotal = totalOf('statsDeaths', 'totalDeaths', 'deathCount', 'deathNum', 'deaths', 'statsDeath');
+  const kd = killsTotal !== null && deathsTotal !== null
+    ? Math.round((killsTotal / deathsTotal) * 1000) / 1000
+    : null;
   return {
     sid: meta.sid || '',
     name: meta.name || season.name || '',
@@ -652,6 +670,9 @@ function parseSeasonReport(raw, meta = {}) {
     wins,
     winrate: games ? winrate : null,
     kda: nullable(overview.kda ?? stats.statsKda),
+    kd,
+    killsTotal,
+    deathsTotal,
     acs: nullable(stats.scoreAvg),
     damageAvg: nullable(stats.damageAvg),
     killsAvg: nullable(stats.killsAvg),
@@ -778,11 +799,18 @@ function summarizeCareerSeasons(rows) {
   };
   const wins = valid.reduce((sum, row) => sum + (Number(row.wins) || 0), 0);
   const ranks = valid.map((row) => Number(row.rankTierMax ?? row.rankTier)).filter((v) => Number.isFinite(v) && v > 0);
+  // 生涯 KD 用击杀与死亡的总数直接相除；比率加权会把「击杀÷死亡」算错，
+  // 而 KDA 的加权平均也换不来 KD。缺总数就留 null，交给界面显示「—」。
+  const killsTotal = valid.reduce((sum, row) => sum + (Number(row.killsTotal) || 0), 0);
+  const deathsTotal = valid.reduce((sum, row) => sum + (Number(row.deathsTotal) || 0), 0);
   return {
     games,
     wins,
     winRate: games ? (wins / games) * 100 : null,
     kda: weighted('kda'),
+    kd: killsTotal > 0 && deathsTotal > 0 ? killsTotal / deathsTotal : null,
+    killsTotal: killsTotal || null,
+    deathsTotal: deathsTotal || null,
     acs: weighted('acs'),
     damageAvg: weighted('damageAvg'),
     headshotRate: weighted('headshotRate'),

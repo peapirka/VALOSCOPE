@@ -81,8 +81,8 @@
       <div class="empty-state" id="emptyState" hidden>
         <div class="empty-art"><div class="empty-ring"></div><span data-icon="crosshair"></span></div>
         <h2>你的战绩，值得被认真记录</h2>
-        <p>用微信或 QQ 扫码连接 WeGame，或导入一份战绩 JSON，开始建立属于你的战斗档案。</p>
-        <div class="empty-actions"><button class="button primary" id="emptyConnectButton"><span data-icon="wechat"></span>扫码连接 WeGame</button><button class="button ghost" id="emptyDemoButton">先看看示例</button></div>
+        <p>用 QQ 或微信扫码连接 WeGame，或导入一份战绩 JSON，开始建立属于你的战斗档案。</p>
+        <div class="empty-actions"><button class="button primary" id="emptyConnectButton"><span data-icon="qq"></span>扫码连接 WeGame</button><button class="button ghost" id="emptyDemoButton">先看看示例</button></div>
       </div>
 
       <div id="pageContent">
@@ -158,7 +158,7 @@
             <div class="wegame-filter" id="careerSeasonFilterRow"><label for="careerSeasonSelect">查看赛幕</label><select id="careerSeasonSelect"><option value="all">全部赛幕</option></select></div>
             <div class="wegame-seasons" id="wegameSeasons"></div>
           </div>
-          <div class="section-heading"><div><span class="section-kicker">FORM BY SEASON</span><h2>分赛幕状态走势</h2></div><div class="chart-switch" id="careerTrendSwitch"><button data-metric="acs" class="active">ACS</button><button data-metric="adr">ADR</button><button data-metric="rating">表现评分</button><button data-metric="hs">爆头率</button><button data-metric="kd">KD</button><button data-metric="winRate">胜率</button></div></div>
+          <div class="section-heading"><div><span class="section-kicker">FORM BY SEASON</span><h2>分赛幕状态走势</h2></div><div class="chart-switch" id="careerTrendSwitch"><button data-metric="acs" class="active">ACS</button><button data-metric="adr">ADR</button><button data-metric="rating">表现评分</button><button data-metric="hs">爆头率</button><button data-metric="kd">KD</button><button data-metric="kda">KDA</button><button data-metric="winRate">胜率</button></div></div>
           <div id="careerTrends"></div>
           <div class="section-heading" style="margin-top:24px"><div><span class="section-kicker">BY SEASON</span><h2>分赛幕数据</h2></div><span class="pill">仅竞技模式 · 按国服赛幕开启日划分</span></div>
           <div id="careerSeasons"></div>
@@ -226,7 +226,7 @@
             <span class="data-hero-icon" data-icon="shield"></span>
           </div>
           <div class="data-grid">
-            <article class="panel source-card"><div class="source-icon" data-icon="shield"></div><span class="pill">唯一登录方式</span><h3>WeGame</h3><p>微信或 QQ 扫码，一次同步全赛幕汇总 + 竞技对局明细（逐回合攻守、十人记分板、击杀与死亡坐标热力图）。票据只存本机。</p><button class="button primary" id="dataWegameConnect">扫码连接 WeGame</button><div class="data-wegame-status" id="dataWegameStatus">尚未连接 WeGame。</div><button class="text-button" id="dataWegameSync">立即同步战绩与全赛幕 <span data-icon="refresh"></span></button><button class="text-button" id="dataWegameDisconnect">断开 WeGame 授权</button></article>
+            <article class="panel source-card"><div class="source-icon" data-icon="shield"></div><span class="pill">唯一登录方式</span><h3>WeGame</h3><p>QQ 或微信扫码，一次同步全赛幕汇总 + 竞技对局明细（逐回合攻守、十人记分板、击杀与死亡坐标热力图）。票据只存本机。</p><button class="button primary" id="dataWegameConnect">扫码连接 WeGame</button><div class="data-wegame-status" id="dataWegameStatus">尚未连接 WeGame。</div><button class="text-button" id="dataWegameSync">立即同步战绩与全赛幕 <span data-icon="refresh"></span></button><button class="text-button" id="dataWegameDisconnect">断开 WeGame 授权</button></article>
             <article class="panel source-card"><div class="source-icon" data-icon="file"></div><h3>战绩文件导入</h3><p>导入 VALOSCOPE JSON 备份，或符合字段规范的自定义战绩文件。</p><button class="button ghost" id="dataImportButton">选择 JSON 文件</button><button class="text-button" id="formatHelpButton">查看字段格式 <span data-icon="arrowRight"></span></button></article>
             <article class="panel source-card"><div class="source-icon" data-icon="download"></div><h3>备份与迁移</h3><p>把当前账号的对局数据导出为 JSON，换电脑或重装前可以先备份。</p><button class="button ghost" id="exportButton">导出战绩备份</button><div class="source-stat" id="dataStat">0 场对局 · 0 KB</div></article>
             <article class="panel source-card"><div class="source-icon" data-icon="file"></div><h3>分析报告</h3><p>仅竞技模式的洞察型报告：一句话速览、擅长特工/定位/地图、待提升项、攻守胜率、跨赛幕成长曲线与武器分析，配图可视化。可导出 PDF 或长图 PNG。</p><div class="report-range"><label for="reportRange">统计时间</label><select id="reportRange"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option><option value="180" selected>近半年</option><option value="0">全部时间</option></select></div><button class="button primary" id="reportPdfButton">导出 PDF 报告</button><button class="button ghost" id="reportImageButton" style="margin-top:8px">导出图片报告</button><div class="source-stat" id="reportStat">基于当前已同步的全部竞技对局</div></article>
@@ -279,16 +279,16 @@
   <div class="modal-backdrop" id="wegameLoginModal" hidden>
     <div class="modal login-modal" role="dialog" aria-modal="true" aria-labelledby="wegameLoginTitle">
       <button class="modal-close" data-close="wegameLoginModal" aria-label="关闭"><svg viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
-      <div class="login-visual"><div class="login-brand">WEGAME</div><div class="login-orb"><img src="../assets/brand-avatar.png" alt="" /></div><h2>解锁完整<br/>赛幕生涯</h2><p>微信 / QQ 扫码 · 全赛幕真值 · 本地加密</p><div class="login-points"><span data-icon="check"></span>逐赛幕读取场次与段位<br/><span data-icon="check"></span>竞技对局与击杀坐标<br/><span data-icon="check"></span>票据只存本机，不上传</div></div>
+      <div class="login-visual"><div class="login-brand">WEGAME</div><div class="login-orb"><img src="../assets/brand-avatar.png" alt="" /></div><h2>解锁完整<br/>赛幕生涯</h2><p>QQ / 微信扫码 · 全赛幕真值 · 本地加密</p><div class="login-points"><span data-icon="check"></span>逐赛幕读取场次与段位<br/><span data-icon="check"></span>竞技对局与击杀坐标<br/><span data-icon="check"></span>票据只存本机，不上传</div></div>
       <div class="login-form-side">
         <span class="section-kicker">WEGAME LINK</span>
         <h2 id="wegameLoginTitle">扫码连接 WeGame</h2>
         <p class="modal-subtitle" id="wegameLoginSubtitle">选择扫码方式，在手机上确认 WeGame 网页登录。</p>
         <div class="login-provider-tabs" role="tablist" aria-label="扫码方式">
-          <button class="login-provider active" data-wegame-provider="wechat" role="tab" aria-selected="true"><span data-icon="wechat"></span>微信扫码</button>
-          <button class="login-provider" data-wegame-provider="qq" role="tab" aria-selected="false"><span data-icon="qq"></span>QQ 扫码</button>
+          <button class="login-provider active" data-wegame-provider="qq" role="tab" aria-selected="true"><span data-icon="qq"></span>QQ 扫码</button>
+          <button class="login-provider" data-wegame-provider="wechat" role="tab" aria-selected="false"><span data-icon="wechat"></span>微信扫码</button>
         </div>
-        <div class="qr-frame" id="wegameQrFrame"><div class="qr-placeholder" id="wegameQrPlaceholder"><span data-icon="wechat"></span><span>正在获取二维码…</span></div><img id="wegameQrImage" alt="WeGame 登录二维码" hidden/><div class="qr-corner tl"></div><div class="qr-corner tr"></div><div class="qr-corner bl"></div><div class="qr-corner br"></div></div>
+        <div class="qr-frame" id="wegameQrFrame"><div class="qr-placeholder" id="wegameQrPlaceholder"><span data-icon="qq"></span><span>正在获取二维码…</span></div><img id="wegameQrImage" alt="WeGame 登录二维码" hidden/><div class="qr-corner tl"></div><div class="qr-corner tr"></div><div class="qr-corner bl"></div><div class="qr-corner br"></div></div>
         <div class="qr-status" id="wegameQrStatus"><span class="spinner"></span><span>等待二维码</span></div>
         <button class="text-button centered" id="wegameCancelQrButton">取消本次连接</button>
         <div class="login-warning" id="wegameLoginWarning" hidden></div>

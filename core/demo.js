@@ -134,13 +134,13 @@ function createDemoData(now = Date.now()) {
     isDemo: true,
     // 示例赛幕汇总：仅为展示排版，不接入任何账号，也不代表真实战绩。
     careerSeasons: [
-      { sid: 'demo-a6', name: '2026赛季 第六幕', current: true, games: 128, wins: 74, winrate: 57.8, kda: 1.36, acs: 238, damageAvg: 152, killsAvg: 19.4, headshotRate: 28.6, kast: 76.2, firstKills: 312, rankTier: 21, rankTierMax: 24 },
-      { sid: 'demo-a5', name: '2026赛季 第五幕', current: false, games: 96, wins: 51, winrate: 53.1, kda: 1.21, acs: 222, damageAvg: 143, killsAvg: 17.8, headshotRate: 26.4, kast: 73.5, firstKills: 224, rankTier: 19, rankTierMax: 21 },
-      { sid: 'demo-a4', name: '2026赛季 第四幕', current: false, games: 84, wins: 44, winrate: 52.4, kda: 1.14, acs: 210, damageAvg: 138, killsAvg: 16.9, headshotRate: 25.1, kast: 71.8, firstKills: 190, rankTier: 17, rankTierMax: 19 },
+      { sid: 'demo-a6', name: '2026赛季 第六幕', current: true, games: 128, wins: 74, winrate: 57.8, kda: 1.36, killsTotal: 1920, deathsTotal: 1798, kd: 1.067, acs: 238, damageAvg: 152, killsAvg: 19.4, headshotRate: 28.6, kast: 76.2, firstKills: 312, rankTier: 21, rankTierMax: 24 },
+      { sid: 'demo-a5', name: '2026赛季 第五幕', current: false, games: 96, wins: 51, winrate: 53.1, kda: 1.21, killsTotal: 1344, deathsTotal: 1310, kd: 1.026, acs: 222, damageAvg: 143, killsAvg: 17.8, headshotRate: 26.4, kast: 73.5, firstKills: 224, rankTier: 19, rankTierMax: 21 },
+      { sid: 'demo-a4', name: '2026赛季 第四幕', current: false, games: 84, wins: 44, winrate: 52.4, kda: 1.14, killsTotal: 1126, deathsTotal: 1138, kd: 0.989, acs: 210, damageAvg: 138, killsAvg: 16.9, headshotRate: 25.1, kast: 71.8, firstKills: 190, rankTier: 17, rankTierMax: 19 },
     ],
     // 示例生涯总量由上方示例赛幕按场次加权汇总，仅用于演示排版，非真实战绩。
     careerTotal: {
-      games: 308, wins: 169, winRate: 54.9, kda: 1.24, acs: 223, damageAvg: 145,
+      games: 308, wins: 169, winRate: 54.9, kda: 1.24, kd: 1.032, killsTotal: 4390, deathsTotal: 4246, acs: 223, damageAvg: 145,
       headshotRate: 26.7, kast: 73.8, firstKills: 726, seasons: 3, rankTierMax: 24,
     },
     careerSyncedAt: now,

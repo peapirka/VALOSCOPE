@@ -777,6 +777,7 @@ const CAREER_TREND_METRICS = {
   rating: { label: '表现评分', color: '#c49bff', digits: 0, suffix: '', fromSummary: (s) => s.rating },
   hs: { label: '爆头率', color: '#e9c46a', digits: 1, suffix: '%', fromSummary: (s) => s.hs },
   kd: { label: 'KD', color: '#5eead4', digits: 2, suffix: '', fromSummary: (s) => s.kd },
+  kda: { label: 'KDA', color: '#a3e635', digits: 2, suffix: '', fromSummary: (s) => s.kda },
   winRate: { label: '胜率', color: '#e9c46a', digits: 0, suffix: '%', fromSummary: (s) => s.winRate },
   fkr: { label: '首杀率', color: '#8aa8ff', digits: 1, suffix: '%', fromSummary: (s) => s.firstKills?.rate },
   kast: { label: 'KAST', color: '#8aa8ff', digits: 1, suffix: '%', fromSummary: (s) => s.kast },
@@ -819,7 +820,9 @@ function wegameTrendPoints(metric) {
     rating: (r) => null, // WeGame 不提供表现评分，留空不估算
     hs: (r) => r.headshotRate,
     kast: (r) => r.kast,
-    kd: (r) => r.kda,
+    // KD 只认击杀÷死亡的真值；WeGame 赛幕汇总给的是 KDA，不能混用。
+    kd: (r) => (r.kd === null || r.kd === undefined ? null : r.kd),
+    kda: (r) => r.kda,
     winRate: (r) => r.winrate,
     fkr: (r) => r.firstKills, // WeGame 只给首杀数，非首杀率，留空
   };
@@ -853,7 +856,11 @@ function seasonAxisLabels(points, xAt, bottom) {
 function careerTrendSvg(points, metric) {
   const conf = CAREER_TREND_METRICS[metric] || CAREER_TREND_METRICS.acs;
   const valid = points.map((p, i) => ({ ...p, i })).filter((p) => typeof p.value === 'number' && Number.isFinite(p.value));
-  if (!valid.length) return '<div class="trend-empty">当前没有可绘制的赛幕真值数据</div>';
+  if (!valid.length) {
+    return metric === 'kd'
+      ? '<div class="trend-empty">没有可画的 KD：WeGame 赛幕汇总只给 KDA，算 KD 还需要击杀与死亡总数</div>'
+      : '<div class="trend-empty">当前没有可绘制的赛幕真值数据</div>';
+  }
   const W = 680, H = 180, L = 42, R = 55, T = 16, B = 30;
   const vals = valid.map((p) => p.value);
   let min = Math.min(...vals), max = Math.max(...vals);
@@ -932,9 +939,15 @@ function renderCareerTrends(matches, seasons) {
   const delta = first && last && first !== last && first.value ? ((last.value - first.value) / Math.abs(first.value) * 100) : null;
   const deltaText = delta === null ? '' : `<span class="pill" style="color:${delta >= 0 ? 'var(--cyan)' : '#ff7a86'}">${delta >= 0 ? '↑' : '↓'} ${Math.abs(delta).toFixed(0)}% 跨赛幕</span>`;
   const sourceNote = useWegame ? 'WeGame 全赛幕竞技真值' : 'WeGame 已同步竞技对局';
+  // KD 必须在有人看到数字的时候就讲清来源差别，否则很容易被当成「以前那个 KDA」。
+  const kdGap = metric === 'kd' && useWegame && covered < points.length
+    ? (covered
+      ? ` · KD=击杀÷死亡，仅 ${covered} 幕带击杀/死亡总数`
+      : ' · KD=击杀÷死亡；赛幕汇总只回 KDA，缺击杀/死亡总数')
+    : '';
   const secondMetric = useWegame ? 'kast' : 'fkr';
   host.innerHTML = `<article class="panel season-trend-card">
-    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>来源：${sourceNote} · 每个点代表一个赛幕${covered < points.length ? ` · ${points.length - covered} 幕缺真值，留空不补` : ''}</span></div>${deltaText}</div>
+    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>来源：${sourceNote} · 每个点代表一个赛幕${!kdGap && covered < points.length ? ` · ${points.length - covered} 幕缺真值，留空不补` : ''}${kdGap}</span></div>${deltaText}</div>
     <div class="season-trend-chart career-cross-chart">${careerTrendSvg(points, metric)}</div>
     <div class="season-trend-foot">${points.map((p) => `<div><span>${esc(p.label)}</span><strong>${typeof p.value === 'number' && Number.isFinite(p.value) ? p.value.toFixed(conf.digits) + conf.suffix : '—'}</strong><small>${p.count} 场</small></div>`).join('')}</div>
   </article>
@@ -1013,16 +1026,24 @@ function renderCareer() {
   // 让「分赛幕 -> 生涯总量」联动；WeGame 没给的指标回退已同步的竞技对局明细。
   const careerTotal = state.data.careerTotal;
   const useTotal = careerTotal && Number(careerTotal.games) > 0;
-  const totalText = (key, digits, suffix = '') => (useTotal && Number.isFinite(Number(careerTotal[key]))
-    ? `${Number(careerTotal[key]).toFixed(digits)}${suffix}` : null);
+  // Number(null) 是 0，不显式排除空值会把「没数据」渲染成 0.00 —— KD 这种派生值尤其致命。
+  const totalText = (key, digits, suffix = '') => {
+    const value = careerTotal?.[key];
+    if (!useTotal || value === null || value === undefined || value === '') return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? `${parsed.toFixed(digits)}${suffix}` : null;
+  };
   const fromTotal = (label, key, digits, unit, fallback, icon, accent, extra = '') => {
     const text = totalText(key, digits);
     if (text !== null) return { label, value: text, unit, icon, accent, note: `全赛幕竞技 ${careerTotal.games} 场（WeGame）`, extra: '' };
-    return { label, value: fallback.value, unit, icon, accent, sample: fallback.sample, extra };
+    return { label, value: fallback.value, unit, icon, accent, sample: fallback.sample, note: fallback.note, extra };
   };
+  // K/D 的赛幕真值需要击杀与死亡总数，WeGame 赛幕汇总没给时就回退本机对局明细的 Σ击杀÷Σ死亡，
+  // 并明确标注来源是明细、不是赛幕汇总，避免读者以为是全生涯官方值。
+  const kdFallbackNote = `${matches.length} 场本机明细 · 非赛幕汇总`;
   const metrics = [
     fromTotal('战斗评分 ACS', 'acs', 0, 'ACS', { value: fmt(s.acs, 0), sample: 'acs' }, 'bolt', '#ff4655', baseNote('acs', 0)),
-    fromTotal('K/D', 'kda', 2, '', { value: fmt(s.kd, 2) }, 'crosshair', '#5eead4', baseNote('kdr', 2)),
+    fromTotal('K/D', 'kd', 2, '', { value: fmt(s.kd, 2), note: kdFallbackNote }, 'crosshair', '#5eead4', baseNote('kdr', 2)),
     { label: 'KPR', value: fmt(s.rates?.kpr, 2), unit: '杀/回合', icon: 'crosshair', accent: '#7dd3fc', note: `${matches.length} 场竞技样本`, extra: baseNote('kpr', 2) },
     { label: 'DPR', value: fmt(s.rates?.dpr, 2), unit: '死/回合', icon: 'heart', accent: '#fb7185', note: `${matches.length} 场竞技样本`, extra: baseNote('dpr', 2) },
     fromTotal('胜率', 'winRate', 0, '%', { value: matches.length ? fmt(s.winRate, 0) : '—' }, 'trophy', '#e9c46a', baseNote('winRate', 0, '%')),
@@ -1040,7 +1061,7 @@ function renderCareer() {
   const seasons = s.seasons || [];
   renderCareerTrends(matches, seasons);
   const notice = '<div class="panel" style="padding:12px 16px;margin-bottom:14px;color:var(--muted);font-size:12px;line-height:1.7">'
-    + '口径：<strong style="color:var(--text)">仅竞技模式</strong>，全部来自 WeGame。全赛幕汇总覆盖全部历史赛季；对局明细按游标翻页抓取近 60 天的全部模式，分析页只取竞技。KAST 单场不提供，按当前赛幕官方值兜底并标注；缺失项留「—」不估算。同段位均值只取本人历史中真实段位分组（≥3 场），不是全服平均。KDR=击杀÷死亡，KPR=击杀÷回合，DPR=死亡÷回合，均由真值直接派生。'
+    + '口径：<strong style="color:var(--text)">仅竞技模式</strong>，全部来自 WeGame。全赛幕汇总覆盖全部历史赛季；对局明细按游标翻页抓取近 60 天的全部模式，分析页只取竞技。KAST 单场不提供，按当前赛幕官方值兜底并标注；缺失项留「—」不估算。同段位均值只取本人历史中真实段位分组（≥3 场），不是全服平均。KDA=（击杀+助攻）÷死亡，KD=击杀÷死亡，两者不是一回事：WeGame 赛幕汇总只回 KDA，KD 需要击杀与死亡总数，拿不到就不算。KPR=击杀÷回合，DPR=死亡÷回合，均由真值直接派生。'
     + '</div>';
   $('#careerSeasons').innerHTML = notice + (seasons.length ? seasons.map((row) => {
     const st = row.summary;
@@ -1813,7 +1834,8 @@ function closeModal(id) {
 }
 
 // ---- WeGame 全赛幕授权与同步（唯一登录方式）----
-let wegameProvider = 'wechat';
+// 默认 QQ 扫码（国服 WeGame 账号绝大多数是 QQ 通道），点「微信扫码」可切换。
+let wegameProvider = 'qq';
 let wegameQrGeneration = 0;
 
 function setWegameProvider(provider) {
@@ -1842,6 +1864,13 @@ function openWegameLogin() {
   $('#wegameQrImage').hidden = true;
   $('#wegameQrPlaceholder').hidden = false;
   const iconName = wegameProvider === 'qq' ? 'qq' : 'wechat';
+  // 副标题跟着当前 provider 走：默认打开就该写清楚是 QQ，而不是笼统的「选择扫码方式」。
+  $$('[data-wegame-provider]').forEach((button) => {
+    const active = button.dataset.wegameProvider === wegameProvider;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  });
+  $('#wegameLoginSubtitle').textContent = `已选${wegameProvider === 'qq' ? 'QQ' : '微信'}扫码，在手机上确认 WeGame 网页登录。`;
   $('#wegameQrPlaceholder').innerHTML = `${icon(iconName)}<span>正在获取二维码…</span>`;
   $('#wegameQrStatus').innerHTML = '<span class="spinner"></span><span>正在连接 WeGame</span>';
   openModal('wegameLoginModal');

@@ -650,6 +650,19 @@ async function runSmokeTest() {
     checks.careerTrendSwitch = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerTrendSwitch button').length`);
     checks.careerTrendToggle = await mainWindow.webContents.executeJavaScript(`(async () => { const b = document.querySelector('#careerTrendSwitch button[data-metric="winRate"]'); if (!b) return false; b.click(); await new Promise(r => setTimeout(r, 100)); const on = b.classList.contains('active') && document.querySelectorAll('#careerTrends .season-trend-chart svg circle').length > 0; document.querySelector('#careerTrendSwitch button[data-metric="acs"]').click(); return on; })()`);
     checks.careerRankHistory = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#careerRankHistory .rank-year-cell').length`);
+    // KD 与 KDA 必须是两套数：曾经 KD 曲线直接取 KDA 字段，标签写 KD、数字是 KDA。
+    checks.careerKdVsKda = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const read = () => [...document.querySelectorAll('#careerTrends .season-trend-foot > div strong')].map(el => el.textContent.trim());
+      document.querySelector('#careerTrendSwitch button[data-metric="kd"]').click();
+      await new Promise(r => setTimeout(r, 140));
+      const kd = read();
+      document.querySelector('#careerTrendSwitch button[data-metric="kda"]').click();
+      await new Promise(r => setTimeout(r, 140));
+      const kda = read();
+      document.querySelector('#careerTrendSwitch button[data-metric="acs"]').click();
+      await new Promise(r => setTimeout(r, 80));
+      return { kd, kda, differs: kd.length === kda.length && kd.every((v, i) => v !== kda[i]), kdHasValue: kd.some(v => v !== '—') };
+    })()`);
     await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('[data-close]').forEach(b => { const el = document.getElementById(b.dataset.close); if (el && !el.hidden) b.click(); })`);
     await mainWindow.webContents.executeJavaScript(`document.querySelector('#careerTrends')?.scrollIntoView({ block: 'start' })`);
     await new Promise((resolve) => setTimeout(resolve, 300));
@@ -692,13 +705,16 @@ async function runSmokeTest() {
       const hasWechat = !!document.querySelector('[data-wegame-provider="wechat"]');
       const hasQq = !!document.querySelector('[data-wegame-provider="qq"]');
       const qqTab = document.querySelector('[data-wegame-provider="qq"]');
+      // 默认必须是 QQ：打开弹窗的第一帧就应停在 QQ 上，不用先点一下才切过去。
+      const defaultQq = qqTab?.getAttribute('aria-selected') === 'true'
+        && document.querySelector('[data-wegame-provider="wechat"]')?.getAttribute('aria-selected') === 'false';
       qqTab?.click();
       await new Promise(r => setTimeout(r, 120));
       const qqActive = qqTab?.getAttribute('aria-selected') === 'true'
         && document.querySelector('[data-wegame-provider="wechat"]')?.getAttribute('aria-selected') === 'false';
       document.querySelector('#wegameCancelQrButton').click();
       await new Promise(r => setTimeout(r, 150));
-      return { opened, closed: document.querySelector('#wegameLoginModal').hidden, tabs: tabs.length, hasWechat, hasQq, qqActive };
+      return { opened, closed: document.querySelector('#wegameLoginModal').hidden, tabs: tabs.length, hasWechat, hasQq, defaultQq, qqActive };
     })()`);
     if (process.argv.includes('--readme-shots')) {
       await mainWindow.webContents.executeJavaScript(`(async () => {
@@ -1048,7 +1064,8 @@ async function runSmokeTest() {
       && checks.syncHelpersAvailable === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
-      && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
+      && checks.careerTrendSwitch === 7 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
+      && checks.careerKdVsKda?.differs === true && checks.careerKdVsKda?.kdHasValue === true
       && checks.wegameSection?.ok === true && checks.wegameLinkage?.hasFilter === true && checks.wegameLinkage?.topBarHidden === true && checks.wegameLinkage?.heroRemoved === true && checks.wegameLinkage?.rankNamed === true && checks.wegameLinkage?.years >= 1 && checks.wegameLinkage?.totalNote?.includes('全赛幕')
       && checks.aboutPage?.nav === true && checks.aboutPage?.cards === 3 && checks.aboutPage?.hasUpdate === true && checks.aboutPage?.hasDisclaimer === true && checks.aboutPage?.hasContact === true && checks.aboutPage?.versionOk === true && checks.aboutPage?.emailOk === true && checks.aboutPage?.biliOk === true && checks.aboutPage?.quarkOk === true && checks.aboutPage?.quarkAboveBtn === true && checks.aboutPage?.cardEqualHeight === true
       && checks.updateFlow?.hasInfo === true && checks.updateFlow?.structured === true && checks.updateFlow?.buttonReset === true && checks.updateFlow?.uiResponded === true
@@ -1061,6 +1078,7 @@ async function runSmokeTest() {
       && checks.deepReview?.barMisalignedBlocks === 0 && checks.deepReview?.meterInnerH >= 5
       && checks.wegameModal?.opened === true && checks.wegameModal?.closed === true
       && checks.wegameModal?.hasWechat === true && checks.wegameModal?.hasQq === true && checks.wegameModal?.qqActive === true
+      && checks.wegameModal?.defaultQq === true
       && checks.reportExport?.pdf === true && checks.reportExport?.png === true
       && checks.reportExport?.structure === true && checks.reportExport?.weaponKills === true && checks.reportExport?.rpiNoWin === true && checks.reportExport?.insights >= 4
       && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 3000 && checks.careerKast !== null
@@ -1317,7 +1335,7 @@ function registerIpc() {
   ipcMain.handle('wegame:startQr', async (_event, options = {}) => {
     // 冒烟只验证弹窗与交互，不触发真实出码网络请求。
     if (smokeMode) throw new Error('冒烟测试模式：不发起真实 WeGame 扫码。');
-    const provider = options?.provider === 'qq' ? 'qq' : 'wechat';
+    const provider = options?.provider === 'wechat' ? 'wechat' : 'qq';
     if (activeWegameQr?.controller) activeWegameQr.controller.abort();
     const controller = new AbortController();
     const entry = { controller };
