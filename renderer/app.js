@@ -62,6 +62,8 @@ const state = {
   syncing: false,
   wegameSyncing: false,
   heatmapMode: 'kill',
+  heatmapFlipped: false,
+  heatmapShowCallouts: true,
   scoreboards: new Map(),
 };
 
@@ -658,6 +660,31 @@ function heatmapPointsFor(name, id, type) {
   });
 }
 
+// 点位标签的 CSS 类：按官方 superRegion 上色，A/B/C 区一眼可分；攻守出生点单独强调。
+function calloutClass(region) {
+  if (region === 'A区') return 'zone-a';
+  if (region === 'B区') return 'zone-b';
+  if (region === 'C区') return 'zone-c';
+  if (region === '中区') return 'zone-mid';
+  if (region === '攻方') return 'zone-atk';
+  if (region === '守方') return 'zone-def';
+  return 'zone-other';
+}
+
+function calloutLayerHtml(meta) {
+  if (!state.heatmapShowCallouts || !meta) return '';
+  const points = A.calloutPoints(meta);
+  if (!points.length) return '';
+  // 出生点另画大标记，不在普通点位里重复；其余点位用官方中文名。
+  const labels = points.filter((p) => !p.isSpawn).map((p) => `<span class="heatmap-callout ${calloutClass(p.region)}" style="left:${(p.x * 100).toFixed(2)}%;top:${(p.y * 100).toFixed(2)}%"><i></i><b>${esc(p.name)}</b></span>`).join('');
+  const { attack, defense } = A.spawnPoints(meta);
+  const spawns = [
+    attack ? `<span class="heatmap-spawn atk" style="left:${(attack.x * 100).toFixed(2)}%;top:${(attack.y * 100).toFixed(2)}%"><b>攻方出生</b></span>` : '',
+    defense ? `<span class="heatmap-spawn def" style="left:${(defense.x * 100).toFixed(2)}%;top:${(defense.y * 100).toFixed(2)}%"><b>守方出生</b></span>` : '',
+  ].join('');
+  return `<div class="heatmap-callouts">${labels}${spawns}</div>`;
+}
+
 function heatmapBlockHtml(name, id, large = false) {
   const meta = mapMetaFor(name, id);
   const src = minimapAsset(name, id);
@@ -667,11 +694,17 @@ function heatmapBlockHtml(name, id, large = false) {
   const mode = state.heatmapMode;
   const count = points.length;
   const note = count
-    ? `${count} 个真实事件坐标${hasApprox ? ' · 死亡点为击杀者记录的近似位置' : ''}`
+    ? `${count} 个真实事件坐标${hasApprox ? ' · 死亡点为击杀者记录的近似位置' : ''} · 点位与攻守出生为官方格位真值，反转后随之旋转`
     : '当前筛选范围没有坐标数据，同步 WeGame 竞技对局后生成。';
   return `<div class="heatmap-block${large ? ' large' : ''}" data-map="${esc(name)}" data-map-id="${esc(id || '')}">
-    <div class="heatmap-head"><span>击杀 / 死亡热力图</span><div class="heatmap-switch"><button data-heat="kill" class="${mode === 'kill' ? 'active' : ''}">击杀位置</button><button data-heat="death" class="${mode === 'death' ? 'active' : ''}">死亡位置</button></div></div>
-    <div class="heatmap-stage">${src ? `<img src="${src}" alt="${esc(name)} 小地图" data-orient="${orient}"/>` : ''}<canvas class="heatmap-canvas" width="${large ? 480 : 320}" height="${large ? 480 : 320}"></canvas></div>
+    <div class="heatmap-head"><span>击杀 / 死亡热力图</span><div class="heatmap-switch">
+      <button data-heat="kill" class="${mode === 'kill' ? 'active' : ''}">击杀位置</button><button data-heat="death" class="${mode === 'death' ? 'active' : ''}">死亡位置</button>
+      <button data-heat-callouts class="${state.heatmapShowCallouts ? 'active' : ''}" title="显示或隐藏官方格位名称">点位</button>
+      <button data-heat-flip class="${state.heatmapFlipped ? 'active' : ''}" title="旋转 180°，攻守上下对调">反转</button>
+    </div></div>
+    <div class="heatmap-stage${state.heatmapFlipped ? ' flipped' : ''}">
+      <div class="heatmap-rotor">${src ? `<img src="${src}" alt="${esc(name)} 小地图" data-orient="${orient}"/>` : ''}<canvas class="heatmap-canvas" width="${large ? 480 : 320}" height="${large ? 480 : 320}"></canvas>${calloutLayerHtml(meta)}</div>
+    </div>
     <div class="heatmap-foot">${esc(note)}</div>
   </div>`;
 }
@@ -2108,7 +2141,7 @@ function openMapDetail(name) {
         <div class="map-detail-main">${heatmapBlockHtml(detail.name, detail.latest?.mapId, true)}</div>
         <div class="map-detail-aside">
           ${sides.samples ? `<div class="map-side-detail"><div class="msd-item atk"><span>进攻方胜率</span><strong>${sides.attackWinRate === null ? '—' : sides.attackWinRate.toFixed(0) + '%'}</strong><small>${sides.attackWins} / ${sides.attackRounds} 回合</small></div><div class="msd-item def"><span>防守方胜率</span><strong>${sides.defenseWinRate === null ? '—' : sides.defenseWinRate.toFixed(0) + '%'}</strong><small>${sides.defenseWins} / ${sides.defenseRounds} 回合</small></div></div>` : '<div class="scoreboard-note">攻守胜率：同步 WeGame 逐回合数据后显示。</div>'}
-          <div class="map-detail-note">热力图来自 WeGame 逐回合击杀坐标；地图按战术板习惯旋转为「包点横向、守方在下、攻方在上」，热力点随底图同步旋转。</div>
+          <div class="map-detail-note">热力图来自 WeGame 逐回合击杀坐标；地图按战术板习惯旋转为「包点横向、守方在下、攻方在上」。点位名称与攻守出生点取自官方格位真值，随热力点一起旋转；点「反转」整体转 180°，攻守上下对调，文字保持正立。</div>
         </div>
       </div>
       <div class="section-heading"><div><span class="section-kicker">AGENT BREAKDOWN</span><h2>这张图上的英雄表现</h2></div></div>
@@ -2252,6 +2285,29 @@ function bindEvents() {
         $$('#mapDetailView .heatmap-switch button').forEach((button) => button.classList.toggle('active', button.dataset.heat === state.heatmapMode));
         paintHeatmaps($('#mapDetailView'));
       } else if (state.page === 'maps') renderMaps();
+      return;
+    }
+    const flip = event.target.closest('[data-heat-flip]');
+    if (flip) {
+      event.stopPropagation();
+      state.heatmapFlipped = !state.heatmapFlipped;
+      // 只切 class，让 CSS transform 走动画；不重建 DOM，否则动画会被打断。
+      $$('.heatmap-block').forEach((block) => block.querySelector('.heatmap-stage')?.classList.toggle('flipped', state.heatmapFlipped));
+      $$('[data-heat-flip]').forEach((button) => button.classList.toggle('active', state.heatmapFlipped));
+      return;
+    }
+    const callouts = event.target.closest('[data-heat-callouts]');
+    if (callouts) {
+      event.stopPropagation();
+      state.heatmapShowCallouts = !state.heatmapShowCallouts;
+      $$('[data-heat-callouts]').forEach((button) => button.classList.toggle('active', state.heatmapShowCallouts));
+      $$('.heatmap-block').forEach((block) => {
+        const meta = mapMetaFor(block.dataset.map, block.dataset.mapId || null);
+        const stage = block.querySelector('.heatmap-stage');
+        const old = stage?.querySelector('.heatmap-callouts');
+        if (old) old.remove();
+        if (state.heatmapShowCallouts && stage) stage.querySelector('.heatmap-rotor')?.insertAdjacentHTML('beforeend', calloutLayerHtml(meta));
+      });
       return;
     }
     const go = event.target.closest('[data-go]');

@@ -345,6 +345,50 @@ async function runSmokeTest() {
       await new Promise(r => setTimeout(r, 150));
       return Boolean(active);
     })()`);
+    // 官方点位标注 + 攻守出生真值 + 反转同步：点位必须和热力点用同一坐标系，
+    // 攻守出生必须来自「重生点」且默认攻上守下，反转后整体 180° 且文字反向旋转保持正立。
+    checks.heatmapCallouts = await mainWindow.webContents.executeJavaScript(`(() => {
+      const block = document.querySelector('#mapDetailView .heatmap-block');
+      if (!block) return { labels: 0, spawns: [], zones: [] };
+      const labels = [...block.querySelectorAll('.heatmap-callout')];
+      const spawns = [...block.querySelectorAll('.heatmap-spawn')].map((el) => ({
+        side: el.classList.contains('atk') ? 'attack' : 'defense',
+        text: el.textContent.trim(),
+        top: parseFloat(el.style.top),
+      }));
+      return {
+        labels: labels.length,
+        zones: [...new Set(labels.map((el) => [...el.classList].find((c) => c.startsWith('zone-'))).filter(Boolean))],
+        spawns,
+        rotor: Boolean(block.querySelector('.heatmap-rotor')),
+      };
+    })()`);
+    checks.heatmapFlip = await mainWindow.webContents.executeJavaScript(`(async () => {
+      const block = document.querySelector('#mapDetailView .heatmap-block');
+      const button = block?.querySelector('[data-heat-flip]');
+      if (!button) return { ok: false };
+      const stage = block.querySelector('.heatmap-stage');
+      const rotor = block.querySelector('.heatmap-rotor');
+      const spawnBefore = [...block.querySelectorAll('.heatmap-spawn')].map((el) => ({ side: el.classList.contains('atk') ? 'attack' : 'defense', top: parseFloat(el.style.top) }));
+      const before = getComputedStyle(rotor).transform;
+      const transition = getComputedStyle(rotor).transitionDuration;
+      button.click();
+      await new Promise((r) => setTimeout(r, 700));
+      const after = getComputedStyle(rotor).transform;
+      const flipped = stage.classList.contains('flipped');
+      const spawnAfter = [...block.querySelectorAll('.heatmap-spawn')].map((el) => ({ side: el.classList.contains('atk') ? 'attack' : 'defense', top: parseFloat(el.style.top) }));
+      const callout = block.querySelector('.heatmap-callout');
+      const textTransform = callout ? getComputedStyle(callout).transform : '';
+      const buttonActive = button.classList.contains('active');
+      // 再翻回来，确认可逆且不残留。
+      button.click();
+      await new Promise((r) => setTimeout(r, 700));
+      const restored = !stage.classList.contains('flipped') && getComputedStyle(rotor).transform === before;
+      const spawnsStableBefore = spawnBefore.length === spawnAfter.length && spawnBefore.every((s, i) => s.top === spawnAfter[i].top && s.side === spawnAfter[i].side);
+      return { ok: flipped && before !== after && buttonActive && restored && spawnsStableBefore && parseFloat(transition) > 0,
+        before, after, flipped, restored, transition, textTransform,
+        spawnsStableBefore, spawnBefore, spawnAfter };
+    })()`);
     // 二级页截图：交付前目视核对底图方向与热力点是否贴合（包点横向、守方在下）。
     fs.mkdirSync(path.join(app.getPath('temp'), 'valoscope-smoke-output'), { recursive: true });
     await mainWindow.webContents.capturePage();
@@ -1107,6 +1151,12 @@ async function runSmokeTest() {
       && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 3000 && checks.careerKast !== null
       && checks.rankIcon === true && checks.mapDetail?.opened === true && checks.mapDetail?.rows > 0 && checks.mapDetail?.animated === 'mapPageIn'
       && checks.heatmapOrientation?.orient && checks.mapDetailBack?.hidden === true && checks.mapDetailBack?.gridVisible === true
+      && checks.heatmapCallouts?.rotor === true && checks.heatmapCallouts?.labels > 0
+      && checks.heatmapCallouts?.zones?.some((z) => z === 'zone-a') === true
+      && checks.heatmapCallouts?.spawns?.length === 2
+      && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'attack' && s.text.includes('攻方')) === true
+      && checks.heatmapCallouts?.spawns?.some((s) => s.side === 'defense' && s.text.includes('守方')) === true
+      && checks.heatmapFlip?.ok === true
       && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true

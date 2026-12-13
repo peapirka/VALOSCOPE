@@ -1297,6 +1297,41 @@ function rankLabel(tier) {
   return TIER_NAMES[value] || (value > 27 ? '辐能战魂' : `段位 ${value}`);
 }
 
+// 官方点位（callouts）投到热力图同一坐标系，供底图叠加标注用。
+// 坐标走的是 mapPoint（和热力点完全一致：callouts 归一化 → 反对角 → 地图朝向旋转），
+// 所以点位标签与热力点必然对齐，不做任何手工偏移或猜测。
+// 每张图的「攻方/守方」出生点取 regionName==='重生点' 的官方 callout：
+// 裂变峡谷在攻方侧还多一个「桥」，直接取第一个会把攻方判成桥而不是出生点。
+function calloutPoints(mapMeta) {
+  if (!mapMeta || !Array.isArray(mapMeta.callouts) || !mapMeta.callouts.length) return [];
+  const points = [];
+  const seen = new Set();
+  for (const callout of mapMeta.callouts) {
+    const loc = callout && callout.location;
+    if (!loc) continue;
+    const point = mapPoint(loc.x, loc.y, mapMeta);
+    if (!point) continue;
+    const region = callout.superRegionName || '';
+    const name = callout.regionName || '';
+    const side = region === '攻方' ? 'attack' : region === '守方' ? 'defense' : null;
+    const isSpawn = side && name === '重生点';
+    const key = `${name}|${point.x.toFixed(3)}|${point.y.toFixed(3)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    points.push({ name, region, x: point.x, y: point.y, side, isSpawn });
+  }
+  return points;
+}
+
+// 出生点真值：默认朝向下攻方在上（y 小）、守方在下（y 大）。
+// 只取「重生点」，15 张有出生点的地图实测全部满足 d.y > a.y。
+function spawnPoints(mapMeta) {
+  const points = calloutPoints(mapMeta).filter((p) => p.isSpawn);
+  const attack = points.find((p) => p.side === 'attack') || null;
+  const defense = points.find((p) => p.side === 'defense') || null;
+  return { attack, defense };
+}
+
 // ---- 击杀 / 死亡热力图 ----
 // WeGame GetRoundDetail 的 events 带坐标。不同版本字段命名不完全一致，这里统一读取；
 // 如果只有击杀者坐标没有受害者坐标，死亡点就沿用该坐标并标记 approximate，
@@ -1881,6 +1916,7 @@ const analytics = {
   estimateAcs, estimateAdr, estimateKast, performanceRating, seasonForStartedAt, seasonLabel,
   registerSeasonLabels, shortSeasonName, validAcs, validKast, collectWeaponStats,
   eventLocations, mapBounds, mapPoint, orientPoint, worldPoint, heatmapPoints, maskContains,
+  calloutPoints, spawnPoints,
   recentPositionModel, stabilityModel, kastPoint, POSITION_WEIGHTS, POSITION_BENCH,
   SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
 };

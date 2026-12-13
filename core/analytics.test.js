@@ -670,3 +670,40 @@ test('team labels follow the known self team instead of the Blue/Red literal', (
   ] } }, { myTeam: 'team-red' });
   assert.deepEqual(players.map((p) => p.team), ['我方', '我方', '敌方']);
 });
+
+test('calloutPoints projects official callouts into the heatmap coordinate space', () => {
+  const maps = require('../assets/maps.json').data;
+  const meta = maps.find((m) => m.displayName === '亚海悬城');
+  assert.ok(meta && meta.callouts.length >= 20);
+  const points = A.calloutPoints(meta);
+  assert.ok(points.length >= 20);
+  assert.ok(points.every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1));
+  assert.ok(points.some((p) => p.name === '部署区'));
+  assert.ok(points.some((p) => p.region === 'A区'));
+  assert.ok(points.some((p) => p.region === 'B区'));
+  // 每个点都必须与热力点走同一变换：直接拿 callout 坐标对比 mapPoint。
+  for (const callout of meta.callouts.slice(0, 5)) {
+    const expected = A.mapPoint(callout.location.x, callout.location.y, meta);
+    assert.ok(points.some((p) => Math.abs(p.x - expected.x) < 1e-9 && Math.abs(p.y - expected.y) < 1e-9));
+  }
+  assert.deepEqual(A.calloutPoints(null), []);
+});
+
+test('spawnPoints uses the official 重生点 and keeps attack above defense', () => {
+  const maps = require('../assets/maps.json').data;
+  const withSpawns = maps.filter((m) => A.spawnPoints(m).attack && A.spawnPoints(m).defense);
+  assert.ok(withSpawns.length >= 14, `expected >=14 maps with spawn points, got ${withSpawns.length}`);
+  for (const meta of withSpawns) {
+    const { attack, defense } = A.spawnPoints(meta);
+    assert.equal(attack.name, '重生点', `${meta.displayName} attack spawn name`);
+    assert.equal(defense.name, '重生点', `${meta.displayName} defense spawn name`);
+    // 默认朝向：攻方在上（y 小）、守方在下（y 大）。反转是界面层整体 180°，
+    // 这里锁住初始真值方向，防止标注把攻守写反。
+    assert.ok(defense.y > attack.y, `${meta.displayName}: defense must be below attack`);
+  }
+  // 裂变峡谷攻方侧还有「桥」，不能被误认成出生点。
+  const fracture = maps.find((m) => m.displayName === '裂变峡谷');
+  const spawns = A.spawnPoints(fracture);
+  assert.equal(spawns.attack.name, '重生点');
+  assert.ok(spawns.attack.y < 0.1, 'fracture attack spawn should be near top');
+});
