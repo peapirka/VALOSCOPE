@@ -29,12 +29,16 @@ body.theme-light .panel,body.theme-light .metric-card{background:var(--surface)}
 body.theme-light .metric-card{background:linear-gradient(145deg,#fff,#f8fafc)}
 body.theme-light .modal{background:#fff;color:var(--text)}
 body.theme-light .login-form-side{background:#fff;color:var(--text)}
-/* 登录弹窗左栏是固定的深色装饰块，文字必须锁浅色：跟随主题会变成深字压深底，几乎读不出来。 */
-body.theme-light .login-visual{background:radial-gradient(circle at 30% 30%,rgba(255,70,85,.18),transparent 40%),linear-gradient(160deg,#1d1822,#121720)}
-body.theme-light .login-visual h2{color:#f2f5f9}
-body.theme-light .login-visual>p{color:#9aa8ba}
-body.theme-light .login-points{color:#a9b6c6}
-body.theme-light .login-points [data-icon]{color:#5eead4}
+/* 浅色主题下登录弹窗左栏也走浅底深字：深色装饰块夹在白底弹窗里像粘上去的，
+ * 而且固定深底要求每个后代都锁浅色，版本一改就漏。整栏随主题，配色靠变量与显式深色即可。 */
+body.theme-light .login-visual{background:radial-gradient(circle at 26% 22%,rgba(226,59,75,.09),transparent 46%),linear-gradient(158deg,#fdfefe,#eef2f8);border-right:1px solid rgba(16,24,40,.07)}
+body.theme-light .login-visual:after{color:rgba(226,59,75,.06)}
+body.theme-light .login-visual h2{color:#111827}
+body.theme-light .login-visual>p{color:#596579}
+body.theme-light .login-points{color:#596579}
+body.theme-light .login-points [data-icon]{color:#0d9488}
+body.theme-light .login-orb{box-shadow:0 10px 34px rgba(226,59,75,.22),inset -8px -8px 22px rgba(0,0,0,.18)}
+body.theme-light .login-orb:after{border-color:rgba(226,59,75,.18)}
 body.theme-light .login-provider{background:#f5f8fc;border-color:rgba(16,24,40,.16);color:#3f4c5e}
 body.theme-light .login-provider:hover{color:#111827;border-color:rgba(16,24,40,.3);background:#eef2f8}
 body.theme-light .login-provider.active{color:#b81f2d;background:rgba(255,70,85,.12);border-color:rgba(226,59,75,.55);box-shadow:inset 0 0 0 1px rgba(226,59,75,.12)}

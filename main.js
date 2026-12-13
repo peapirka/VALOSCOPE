@@ -358,6 +358,31 @@ async function runSmokeTest() {
     })()`);
     checks.rankIcon = await mainWindow.webContents.executeJavaScript(`Boolean(document.querySelector('#rankEmblem img'))`);
     checks.themeQuick = await mainWindow.webContents.executeJavaScript(`(async () => { await window.valoscope.saveSettings({ theme: 'dark' }); await new Promise(r => setTimeout(r, 180)); const dark = document.body.classList.contains('theme-dark'); document.querySelector('#themeQuickButton').click(); await new Promise(r => setTimeout(r, 220)); const light = document.body.classList.contains('theme-light'); document.querySelector('#themeQuickButton').click(); await new Promise(r => setTimeout(r, 220)); return dark && light && document.querySelector('#themeQuickLabel').textContent.includes('跟随系统'); })()`);
+    // 主题按钮只管颜色：切主题时字号必须原样不动（曾经点一下就把「大」打回「标准」）。
+    checks.themeKeepsFontScale = await mainWindow.webContents.executeJavaScript(`(async () => {
+      await window.valoscope.saveSettings({ theme: 'dark', fontScale: 'large' });
+      await new Promise(r => setTimeout(r, 240));
+      const read = () => ({
+        scale: getComputedStyle(document.body).getPropertyValue('--font-scale').trim(),
+        hasLarge: document.body.classList.contains('font-large'),
+        fs: parseFloat(getComputedStyle(document.body).fontSize),
+      });
+      const before = read();
+      document.querySelector('#themeQuickButton').click();
+      await new Promise(r => setTimeout(r, 320));
+      const afterLight = read();
+      document.querySelector('#themeQuickButton').click();
+      await new Promise(r => setTimeout(r, 320));
+      const afterSystem = read();
+      await window.valoscope.saveSettings({ theme: 'dark', fontScale: 'normal' });
+      await new Promise(r => setTimeout(r, 200));
+      return {
+        before, afterLight, afterSystem,
+        ok: before.scale === afterLight.scale && before.scale === afterSystem.scale
+          && before.hasLarge && afterLight.hasLarge && afterSystem.hasLarge
+          && before.fs === afterLight.fs && before.fs === afterSystem.fs,
+      };
+    })()`);
     // 浅色模式回归：CURRENT ACT 卡片、圆环中心、地图标题都不能再是深色底上的深色文字/深色块。
     checks.lightThemeFix = await mainWindow.webContents.executeJavaScript(`(async () => {
       const before = await window.valoscope.getState();
@@ -1082,7 +1107,7 @@ async function runSmokeTest() {
       && checks.reportPngWidth >= 1400 && checks.reportPngHeight >= 3000 && checks.careerKast !== null
       && checks.rankIcon === true && checks.mapDetail?.opened === true && checks.mapDetail?.rows > 0 && checks.mapDetail?.animated === 'mapPageIn'
       && checks.heatmapOrientation?.orient && checks.mapDetailBack?.hidden === true && checks.mapDetailBack?.gridVisible === true
-      && checks.themeQuick === true && checks.sidebarAvatar === true
+      && checks.themeQuick === true && checks.themeKeepsFontScale?.ok === true && checks.sidebarAvatar === true
       && checks.drawerNoWeaponTable === true && checks.lightDotRing === true
       && checks.expiredRelogin?.reconnectVisible === true && checks.expiredRelogin?.toastHasAction === true
       && checks.expiredRelogin?.opened === true && checks.expiredRelogin?.title === '重新授权 WeGame'

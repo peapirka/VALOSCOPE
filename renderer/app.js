@@ -1140,9 +1140,10 @@ function renderDataPage() {
   $('#modalSettingPageSize').value = String(settings.pageSize ?? 10);
   $('#modalSettingMode').value = settings.defaultMode || 'all';
   $('#modalSettingTheme').value = settings.theme || 'dark';
+  // 这里只回填控件，不改字号：字号属于全局外观，由设置保存链与启动初始化负责。
+  // 以前在这里顺手 applyFontScale，导致点一下标题栏主题按钮也顺手把字号打回标准。
   const fontScale = FONT_SCALES.includes(settings.fontScale) ? settings.fontScale : 'normal';
   $('#modalSettingFontScale').value = fontScale;
-  applyFontScale(fontScale);
   document.body.classList.toggle('compact', compact);
   document.body.classList.toggle('reduce-motion', Boolean(settings.reduceMotion));
 }
@@ -2431,6 +2432,8 @@ function bindEvents() {
   api.onDataChanged(setState);
   api.onSettingsChanged((settings) => {
     state.data.settings = { ...(state.data.settings || {}), ...settings };
+    // 字号跟着设置走：主进程存的档位就是唯一真值，重启与外部改动都靠这里落地。
+    applyFontScale(settings.fontScale);
     renderDataPage();
     renderFilterOptions();
     renderAll();
@@ -2495,6 +2498,8 @@ async function init() {
     state.filters.mode = data.settings?.defaultMode || 'all';
     state.pageSize = Number(data.settings?.pageSize) || 10;
     applyTheme({ theme: data.settings?.theme || 'dark', dark: data.themeDark });
+    // 启动就按存下的档位落地字号：否则存了「大」也一直是标准，直到别处顺手重算一次才突然变大。
+    applyFontScale(data.settings?.fontScale);
     renderAll();
     loadAboutInfo();
     if (data.wegameCredential?.expired) {
