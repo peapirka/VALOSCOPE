@@ -776,7 +776,6 @@ const CAREER_TREND_METRICS = {
   adr: { label: 'ADR', color: '#ff9f68', digits: 0, suffix: '', fromSummary: (s) => s.adr },
   rating: { label: '表现评分', color: '#c49bff', digits: 0, suffix: '', fromSummary: (s) => s.rating },
   hs: { label: '爆头率', color: '#e9c46a', digits: 1, suffix: '%', fromSummary: (s) => s.hs },
-  kd: { label: 'KD', color: '#5eead4', digits: 2, suffix: '', fromSummary: (s) => s.kd },
   kda: { label: 'KDA', color: '#a3e635', digits: 2, suffix: '', fromSummary: (s) => s.kda },
   winRate: { label: '胜率', color: '#e9c46a', digits: 0, suffix: '%', fromSummary: (s) => s.winRate },
   fkr: { label: '首杀率', color: '#8aa8ff', digits: 1, suffix: '%', fromSummary: (s) => s.firstKills?.rate },
@@ -820,8 +819,6 @@ function wegameTrendPoints(metric) {
     rating: (r) => null, // WeGame 不提供表现评分，留空不估算
     hs: (r) => r.headshotRate,
     kast: (r) => r.kast,
-    // KD 只认击杀÷死亡的真值；WeGame 赛幕汇总给的是 KDA，不能混用。
-    kd: (r) => (r.kd === null || r.kd === undefined ? null : r.kd),
     kda: (r) => r.kda,
     winRate: (r) => r.winrate,
     fkr: (r) => r.firstKills, // WeGame 只给首杀数，非首杀率，留空
@@ -856,11 +853,7 @@ function seasonAxisLabels(points, xAt, bottom) {
 function careerTrendSvg(points, metric) {
   const conf = CAREER_TREND_METRICS[metric] || CAREER_TREND_METRICS.acs;
   const valid = points.map((p, i) => ({ ...p, i })).filter((p) => typeof p.value === 'number' && Number.isFinite(p.value));
-  if (!valid.length) {
-    return metric === 'kd'
-      ? '<div class="trend-empty">没有可画的 KD：WeGame 赛幕汇总只给 KDA，算 KD 还需要击杀与死亡总数</div>'
-      : '<div class="trend-empty">当前没有可绘制的赛幕真值数据</div>';
-  }
+  if (!valid.length) return '<div class="trend-empty">当前没有可绘制的赛幕真值数据</div>';
   const W = 680, H = 180, L = 42, R = 55, T = 16, B = 30;
   const vals = valid.map((p) => p.value);
   let min = Math.min(...vals), max = Math.max(...vals);
@@ -939,15 +932,9 @@ function renderCareerTrends(matches, seasons) {
   const delta = first && last && first !== last && first.value ? ((last.value - first.value) / Math.abs(first.value) * 100) : null;
   const deltaText = delta === null ? '' : `<span class="pill" style="color:${delta >= 0 ? 'var(--cyan)' : '#ff7a86'}">${delta >= 0 ? '↑' : '↓'} ${Math.abs(delta).toFixed(0)}% 跨赛幕</span>`;
   const sourceNote = useWegame ? 'WeGame 全赛幕竞技真值' : 'WeGame 已同步竞技对局';
-  // KD 必须在有人看到数字的时候就讲清来源差别，否则很容易被当成「以前那个 KDA」。
-  const kdGap = metric === 'kd' && useWegame && covered < points.length
-    ? (covered
-      ? ` · KD=击杀÷死亡，仅 ${covered} 幕带击杀/死亡总数`
-      : ' · KD=击杀÷死亡；赛幕汇总只回 KDA，缺击杀/死亡总数')
-    : '';
   const secondMetric = useWegame ? 'kast' : 'fkr';
   host.innerHTML = `<article class="panel season-trend-card">
-    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>来源：${sourceNote} · 每个点代表一个赛幕${!kdGap && covered < points.length ? ` · ${points.length - covered} 幕缺真值，留空不补` : ''}${kdGap}</span></div>${deltaText}</div>
+    <div class="season-trend-head"><div><h3>跨赛幕 ${conf.label} 成长曲线</h3><span>来源：${sourceNote} · 每个点代表一个赛幕${covered < points.length ? ` · ${points.length - covered} 幕缺真值，留空不补` : ''}</span></div>${deltaText}</div>
     <div class="season-trend-chart career-cross-chart">${careerTrendSvg(points, metric)}</div>
     <div class="season-trend-foot">${points.map((p) => `<div><span>${esc(p.label)}</span><strong>${typeof p.value === 'number' && Number.isFinite(p.value) ? p.value.toFixed(conf.digits) + conf.suffix : '—'}</strong><small>${p.count} 场</small></div>`).join('')}</div>
   </article>
