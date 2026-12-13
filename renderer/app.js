@@ -689,11 +689,25 @@ function calloutLayerHtml(meta) {
   return `<div class="heatmap-callouts">${labels}${spawns}</div>`;
 }
 
+// 同一张图在同一次 HTML 生成与随后的 paint 里会各扫描一遍逐回合事件。
+// 模块级一次性暂存：HTML 生成时算好的点按「图+模式+数据版本」存下，paint 命中即复用；
+// key 变了就重算，切换击杀/死亡或筛选/数据变化都会自动失效，不会用到过期点。
+const heatPointStash = new Map();
+// 沿用 deepCacheKey 的口径：筛选变化只触发 renderAll、不递增 dataVersion，
+// 必须把筛选条件一起写进 key，否则改了时间范围/模式后 paint 会复用旧点。
+function heatPointKey(name, id, type) {
+  const f = state.filters;
+  return [dataVersion, name, id || '', type, f.days, f.mode, f.map, f.agent, f.season, f.query || ''].join('|');
+}
+
 function heatmapBlockHtml(name, id, large = false) {
   const meta = mapMetaFor(name, id);
   const src = minimapAsset(name, id);
   const orient = meta?.orientation && meta.orientation !== 'none' ? meta.orientation : 'none';
   const points = heatmapPointsFor(name, id, state.heatmapMode);
+  // 若渲染中途切页导致某次 set 没有对应 paint，限制暂存条目上限，避免长期驻留。
+  if (heatPointStash.size > 32) heatPointStash.clear();
+  heatPointStash.set(heatPointKey(name, id, state.heatmapMode), points);
   const hasApprox = points.some((p) => p.approximate);
   const mode = state.heatmapMode;
   const count = points.length;
@@ -757,7 +771,12 @@ function drawHeatmap(canvas, points, type) {
 function paintHeatmaps(root = document) {
   $$('.heatmap-block', root).forEach((block) => {
     const canvas = block.querySelector('canvas');
-    const points = heatmapPointsFor(block.dataset.map, block.dataset.mapId || null, state.heatmapMode);
+    const name = block.dataset.map;
+    const id = block.dataset.mapId || null;
+    const key = heatPointKey(name, id, state.heatmapMode);
+    const cached = heatPointStash.get(key);
+    const points = cached || heatmapPointsFor(name, id, state.heatmapMode);
+    heatPointStash.delete(key); // 一次性：后续切换模式/筛选都重新算，不保留陈旧引用
     drawHeatmap(canvas, points, state.heatmapMode);
   });
 }

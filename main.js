@@ -339,13 +339,25 @@ async function runSmokeTest() {
       const first = document.querySelector('#mapDetailView .heatmap-block');
       if (!first) return false;
       const name = first.dataset.map;
+      const sig = () => {
+        const c = document.querySelector('#mapDetailView .heatmap-canvas');
+        if (!c) return '';
+        const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+        let s = 0;
+        for (let i = 3; i < data.length; i += 4) s = (s + data[i] * (i % 251)) >>> 0;
+        return String(s);
+      };
+      const killSig = sig();
       first.querySelector('[data-heat="death"]').click();
       await new Promise(r => setTimeout(r, 150));
       const block = [...document.querySelectorAll('#mapDetailView .heatmap-block')].find(b => b.dataset.map === name);
       const active = block?.querySelector('[data-heat="death"]')?.classList.contains('active');
+      const deathSig = sig();
       block?.querySelector('[data-heat="kill"]')?.click();
       await new Promise(r => setTimeout(r, 150));
-      return Boolean(active);
+      const backSig = sig();
+      // 缓存点位只省重复扫描，不能让画布停在旧模式：kill/death 像素签名必须不同，切回 kill 必须复原。
+      return { ok: Boolean(active) && killSig !== deathSig && killSig === backSig, active, killSig, deathSig, backSig };
     })()`);
     // 官方点位标注 + 攻守出生真值 + 反转同步：点位必须和热力点用同一坐标系，
     // 攻守出生必须来自「重生点」且默认攻上守下，反转后整体 180° 且文字反向旋转保持正立。
@@ -1262,7 +1274,7 @@ async function runSmokeTest() {
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
-      && checks.syncHelpersAvailable === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle === true
+      && checks.syncHelpersAvailable === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
