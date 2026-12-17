@@ -35,6 +35,37 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const CREDENTIAL_COOKIE_KEYS = ['tgp_id', 'tgp_ticket', 'tgp_env', 'tgp_user_type', 'tgp_third_openid', '_qimei_uuid42', '_qimei_fingerprint', '_qimei_q36', '_qimei_h38'];
 const TIMING_KEYS = ['ct', 'refresh_wt_span', 'refresh_ct_span', 'expires', 'server_time'];
 
+// 换票接口把续期票据 ct 放在哪儿并不稳定：见过 data.ct 顶层，也见过 data.ct_info.ct，
+// 还有随 Set-Cookie 下发的。只认 data.ct 会让 ct 静默丢失，自动续期从此空转、短票一过期就要重扫。
+// 统一从「data 顶层 → data.ct_info → Cookie」依次兜底，三级都不重复覆盖已有值。
+function pickTimingValue(key, data, jar) {
+  const candidates = [data, data?.ct_info, data?.data];
+  for (const src of candidates) {
+    if (!src || typeof src !== 'object') continue;
+    const value = src[key];
+    if (value !== undefined && value !== null && value !== '') return value;
+  }
+  if (jar?.get) {
+    // ct 在 Cookie 里可能就叫 ct，也可能带前缀；都认，避免换票链路把它漏掉。
+    for (const cookieKey of [key, `tgp_${key}`, `wegame_${key}`]) {
+      const value = jar.get(cookieKey);
+      if (value !== undefined && value !== null && value !== '') return value;
+    }
+  }
+  return undefined;
+}
+
+// 把换票响应里的时效/续期字段写进 credential，ct 走三级兜底。返回是否成功拿到 ct。
+// 已有值（尤其是先前从更可靠来源取到的 ct）不被低优先级来源覆盖。
+function absorbTiming(credential, data, jar) {
+  for (const key of TIMING_KEYS) {
+    if (credential[key] !== undefined && credential[key] !== null && credential[key] !== '') continue;
+    const value = pickTimingValue(key, data, jar);
+    if (value !== undefined && value !== null && value !== '') credential[key] = value;
+  }
+  return Boolean(credential.ct);
+}
+
 class WegameError extends Error {
   constructor(message, authInvalid = false) {
     super(message);
@@ -252,10 +283,7 @@ async function exchangeTicket(session, wxCode) {
     const value = jar.get(key) || fallback[key];
     if (value !== undefined && value !== null && String(value) !== '') credential[key] = String(value);
   }
-  for (const key of TIMING_KEYS) {
-    const value = data[key];
-    if (value !== undefined && value !== null && value !== '') credential[key] = value;
-  }
+  absorbTiming(credential, data, jar);
   if (!credential.tgp_ticket || !credential.tgp_id) {
     throw new WegameError('WeGame 登录成功但没有返回有效票据，请重试。', true);
   }
@@ -440,10 +468,7 @@ async function exchangeTicketQq(session, redirectUrl) {
       const value = wegameJar.get(key) || fallback[key];
       if (value !== undefined && value !== null && String(value) !== '') credential[key] = String(value);
     }
-    for (const key of TIMING_KEYS) {
-      const value = data[key];
-      if (value !== undefined && value !== null && value !== '') credential[key] = value;
-    }
+    absorbTiming(credential, data, wegameJar);
     if (!credential.tgp_ticket || !credential.tgp_id) {
       throw new WegameError('QQ 登录成功但没有返回有效票据，请重试。', true);
     }
@@ -1264,7 +1289,7 @@ module.exports = {
   WegameError, CookieJar, createQr, pollQr, exchangeTicket, refreshTicket,
   createQrQq, pollQrQq, exchangeTicketQq, calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
   isRefreshDue, refreshDelayMs, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
-  credentialStatus, expiresAtOf, summarizeCareerSeasons, GAMEINFO_URL,
+  credentialStatus, expiresAtOf, absorbTiming, pickTimingValue, summarizeCareerSeasons, GAMEINFO_URL,
   loadGameInfo, buildAssetNames, getBattleList, battleCursor, getBattleDetail, getRoundList, getRoundDetail,
   battleToRawMatch, scoreboardFromDetail, syncBattles, eventCoords, apiPost, parseWeaponStats,
 };

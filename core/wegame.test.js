@@ -5,7 +5,7 @@ const {
   syncCareer, loadSeasons, GAMEINFO_URL,
   buildAssetNames, battleToRawMatch, scoreboardFromDetail, getBattleList, eventCoords,
   calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
-  createQrQq, pollQrQq, exchangeTicketQq,
+  createQrQq, pollQrQq, exchangeTicketQq, absorbTiming, pickTimingValue,
 } = require('./wegame');
 
 test('cookie jar absorbs set-cookie and builds the request header', () => {
@@ -16,6 +16,47 @@ test('cookie jar absorbs set-cookie and builds the request header', () => {
   assert.match(jar.header(), /tgp_ticket=abc123/);
   assert.match(jar.header(), /tgp_id=42/);
   assert.match(jar.header(), /ct=token-9/);
+});
+
+test('absorbTiming picks ct from data.ct top level', () => {
+  const cred = {};
+  const gotCt = absorbTiming(cred, { ct: 'ct-top', refresh_wt_span: 1800, expires: 604800 }, null);
+  assert.equal(gotCt, true);
+  assert.equal(cred.ct, 'ct-top');
+  assert.equal(cred.refresh_wt_span, 1800);
+  assert.equal(cred.expires, 604800);
+});
+
+test('absorbTiming falls back to data.ct_info.ct (real login response shape)', () => {
+  const cred = {};
+  // 顶层有其它时效字段但没 ct；ct 藏在 ct_info 里——这正是旧代码漏掉、导致重启就过期的形态。
+  const gotCt = absorbTiming(cred, {
+    refresh_wt_span: 1800, refresh_ct_span: 21600, expires: 604800, server_time: 100,
+    ct_info: { ct: 'ct-nested', wt: 'ticket-x' },
+  }, null);
+  assert.equal(gotCt, true);
+  assert.equal(cred.ct, 'ct-nested');
+  assert.equal(cred.refresh_wt_span, 1800);
+  assert.equal(cred.expires, 604800);
+});
+
+test('absorbTiming falls back to ct from cookie jar', () => {
+  const cred = {};
+  const jar = new CookieJar({ ct: 'ct-cookie' });
+  const gotCt = absorbTiming(cred, { expires: 604800 }, jar);
+  assert.equal(gotCt, true);
+  assert.equal(cred.ct, 'ct-cookie');
+});
+
+test('absorbTiming does not overwrite an existing ct with a lower-priority source', () => {
+  const cred = { ct: 'ct-first' };
+  const jar = new CookieJar({ ct: 'ct-cookie' });
+  absorbTiming(cred, { ct_info: { ct: 'ct-nested' } }, jar);
+  assert.equal(cred.ct, 'ct-first');
+});
+
+test('pickTimingValue returns undefined when no source has the key', () => {
+  assert.equal(pickTimingValue('ct', { expires: 1 }, new CookieJar()), undefined);
 });
 
 test('parses a season report without inventing missing values', () => {
