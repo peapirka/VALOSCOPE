@@ -698,7 +698,10 @@ body.theme-light .coach-detail p b{color:#1b2233}
 .metric-id{font-family:ui-monospace,Consolas,monospace;font-size:calc(8.4px * var(--font-scale,1));color:var(--muted-2);font-weight:700;padding-top:2px}
 .metric-name{display:grid;gap:2px}
 .metric-name b{font-size:calc(10px * var(--font-scale,1));font-weight:800}
-.metric-value{font-size:calc(15px * var(--font-scale,1));font-weight:800;letter-spacing:-.02em}
+/* 深度复盘 metric-row 的数值字号：必须限定 .metric-row 作用域。
+   曾写成全局 .metric-value，把第 11 行总览卡片的 25px 主值覆盖成 15px，
+   导致总览「304 评分 | 292 ACS」里副值(17px)反而比主值(15px)大，主次颠倒。 */
+.metric-row .metric-value{font-size:calc(15px * var(--font-scale,1));font-weight:800;letter-spacing:-.02em}
 .metric-base-cell{font-size:calc(8.6px * var(--font-scale,1));color:var(--muted);padding-top:2px}
 .metric-base.muted{color:var(--muted-2)}
 .metric-text{display:grid;gap:2px;min-width:0}

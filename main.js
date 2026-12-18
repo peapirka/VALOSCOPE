@@ -287,6 +287,22 @@ async function runSmokeTest() {
       wegame.absorbTiming(c2, {}, new (require('./core/wegame').CookieJar)({ ct: 'smoke-cookie-ct' }));
       return fromInfo && c2.ct === 'smoke-cookie-ct';
     })();
+    // 回归：同步超出 roundDetailLimit 的竞技场次 incoming 事件为空，不得洗掉历史热力图坐标。
+    checks.mergeKeepsHeatEvents = (() => {
+      const old = { id: 'smoke-heat', startedAt: '2026-11-01T12:00:00Z', subject: 's', killEvents: [{ roundNum: 1, x: 0.4 }], roundLog: [{ round_num: 1 }] };
+      const fresh = { ...old, kills: 22, killEvents: [], roundLog: [] };
+      const merged = mergeMatches([old], [fresh]);
+      return merged[0].kills === 22 && merged[0].killEvents.length === 1 && merged[0].roundLog.length === 1;
+    })();
+    // 回归：总览 dual 卡片主值字号必须大于副值，否则「304 评分 | 292 ACS」主次颠倒。
+    checks.metricFontHierarchy = await mainWindow.webContents.executeJavaScript(`(() => {
+      const dual = document.querySelector('#metricGrid .metric-value.dual');
+      if (!dual) return false;
+      const main = dual.querySelector('b:not(.metric-secondary)');
+      const sec = dual.querySelector('.metric-secondary');
+      if (!main || !sec) return false;
+      return parseFloat(getComputedStyle(main).fontSize) > parseFloat(getComputedStyle(sec).fontSize);
+    })()`);
     // 回归：同步落盘的真值字段必须能扛住启动迁移，否则重启后详情/攻守胜率/热力图全空。
     checks.migrationKeepsLocalTruth = (() => {
       const baseRaw = {
@@ -1318,7 +1334,7 @@ async function runSmokeTest() {
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
-      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
+      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.mergeKeepsHeatEvents === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
@@ -1816,7 +1832,10 @@ function registerIpc() {
     try {
       result = await wegame.syncBattles(credential, {
         subject: options.subject || store.data?.wegameSubject || undefined,
-        roundDetailLimit: 10,
+        // 逐回合击杀坐标来自 GetRoundDetail，只竞技模式有。旧值 10 只给最近 10 场竞技
+        // 拉坐标，更早的竞技场次（如源工重镇/天枢云阙的老对局）热力图必然空白。
+        // 提到 60 覆盖 syncDays 窗口内全部竞技场次；空事件不会覆盖已有坐标（见 mergeMatches）。
+        roundDetailLimit: 60,
         localAssets,
         onCredentialUpdate,
         accountKey,

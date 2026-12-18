@@ -62,6 +62,32 @@ test('merge deduplicates by match id', () => {
   assert.equal(merged[0].acs, 300);
 });
 
+test('merge does not wipe existing kill events when a later sync has no round detail', () => {
+  // 回归：syncBattles 只给最近 N 场竞技拉逐回合坐标，超出窗口的场次 incoming.killEvents
+  // 是空数组。若直接 spread，历史已补到的热力图坐标会被洗空（源工重镇老图曾因此没点）。
+  const old = {
+    id: 'duel-1', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', mode: 'competitive',
+    killEvents: [{ roundNum: 1, killer: 'me', x: 0.4, y: 0.6 }],
+    roundLog: [{ round_num: 1, is_attack: 1, is_win: 1 }],
+  };
+  const refreshed = {
+    ...old, kills: 22, killEvents: [], roundLog: [],
+  };
+  const merged = A.mergeSyncedMatches([old], [refreshed], 'subject-a', 'subject-a');
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].kills, 22, '列表真值仍用新值');
+  assert.equal(merged[0].killEvents.length, 1, '空事件不得覆盖已有坐标');
+  assert.equal(merged[0].roundLog.length, 1, '空回合不得覆盖已有回合');
+});
+
+test('merge still takes fresh non-empty kill events', () => {
+  const old = { id: 'duel-2', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', killEvents: [{ roundNum: 1, x: 0.1 }] };
+  const refreshed = { ...old, killEvents: [{ roundNum: 2, x: 0.8 }] };
+  const merged = A.mergeMatches([old], [refreshed]);
+  assert.equal(merged[0].killEvents.length, 1);
+  assert.equal(merged[0].killEvents[0].roundNum, 2, '新的非空真值必须覆盖旧的');
+});
+
 test('repeat sync keeps older matches of the same account', () => {
   const old = { id: 'old', startedAt: '2026-10-01T12:00:00Z', subject: 'subject-a', kills: 10 };
   const shared = { id: 'shared', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', kills: 12 };

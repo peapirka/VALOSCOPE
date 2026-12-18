@@ -341,6 +341,15 @@ function mergeMatches(existing = [], incoming = []) {
       raw: match.raw || current.raw,
       // 经济评分来自单场详情，个别旧场次详情缺失时不要把已有真值覆盖成 null。
       economyScore: match.economyScore ?? current.economyScore,
+      // 逐回合真值字段：syncBattles 只给最近 N 场竞技拉 roundDetail，超出窗口的场次
+      // incoming 的 killEvents/roundLog 会是空数组。直接 spread 会把历史已补到的坐标
+      // 洗成空，导致源工重镇这类老图热力图突然没点。空数组不覆盖已有的非空真值。
+      killEvents: (Array.isArray(match.killEvents) && match.killEvents.length)
+        ? match.killEvents
+        : (Array.isArray(current.killEvents) ? current.killEvents : match.killEvents),
+      roundLog: (Array.isArray(match.roundLog) && match.roundLog.length)
+        ? match.roundLog
+        : (Array.isArray(current.roundLog) ? current.roundLog : match.roundLog),
     });
   }
   return [...map.values()].sort((a, b) => {
