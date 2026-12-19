@@ -1320,6 +1320,136 @@ function rankLabel(tier) {
   return TIER_NAMES[value] || (value > 27 ? '辐能战魂' : `段位 ${value}`);
 }
 
+// 单场紧凑数据总览：从逐回合真值聚合攻/守分项。
+// 经济字段 WeGame 不提供（economyScore 是 0-100 评分，不是金钱），留空不猜。
+function sideBreakdown(match) {
+  const log = Array.isArray(match?.roundLog) ? match.roundLog : [];
+  const clean = (v) => {
+    if (v === null || v === undefined || v === '') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const sides = {
+    attack: { rounds: 0, kills: 0, deaths: 0, assists: 0, damage: 0, damagePerRound: null },
+    defense: { rounds: 0, kills: 0, deaths: 0, assists: 0, damage: 0, damagePerRound: null },
+  };
+  for (const row of log) {
+    if (!row || typeof row !== 'object') continue;
+    const side = Number(row.is_attack) === 1 ? 'attack' : 'defense';
+    const s = sides[side];
+    s.rounds += 1;
+    s.kills += clean(row.kills);
+    s.deaths += clean(row.deaths);
+    s.assists += clean(row.assists);
+    s.damage += clean(row.damage);
+  }
+  for (const s of [sides.attack, sides.defense]) {
+    s.damagePerRound = s.rounds ? Math.round(s.damage / s.rounds) : null;
+  }
+  return sides;
+}
+
+// 记分板排序：数值列升降序，文本列按中文排序；key=null 保持接口原顺序。
+function sortScoreboard(players, sort) {
+  if (!Array.isArray(players)) return [];
+  const key = sort?.key;
+  if (!key) return [...players];
+  const value = (p) => {
+    if (key === 'name') return String(p?.name || '');
+    if (key === 'agent') return String(p?.agent || '');
+    if (key === 'kd') return p?.deaths > 0 ? (Number(p.kills) || 0) / p.deaths : (Number(p.kills) || 0);
+    const n = Number(p?.[key]);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const dir = sort?.dir === 'asc' ? 1 : -1;
+  return [...players].sort((a, b) => {
+    const av = value(a), bv = value(b);
+    const cmp = typeof av === 'string' ? av.localeCompare(bv, 'zh') : av - bv;
+    return cmp * dir;
+  });
+}
+
+// 对手列表：从十人记分板筛出敌方。伤害取 raw.totalDamage 真值（不是 statsScore 战斗分）。
+function opponentsFromScoreboard(scoreboard) {
+  const players = Array.isArray(scoreboard) ? scoreboard : [];
+  const clean = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  return players
+    .filter((p) => p && !p.isSelf && String(p.team) === '敌方')
+    .map((p) => ({
+      name: String(p.name || '—'),
+      agent: p.agent || null,
+      agentId: p.agentId || null,
+      avatar: p.avatar || null,
+      tier: clean(p.tier),
+      rank: rankLabel(p.tier),
+      kills: clean(p.kills),
+      deaths: clean(p.deaths),
+      assists: clean(p.assists),
+      damage: clean(p.raw?.totalDamage ?? p.totalDamage),
+    }))
+    .sort((a, b) => (b.damage || 0) - (a.damage || 0));
+}
+
+// 对位数据：我 vs 每个敌方选手的击杀/死亡，从逐回合击杀事件重算。
+// 口径：击杀 = 我击杀该对手的次数；死亡 = 该对手击杀我的次数。
+// 各对手求和 = 我方总击杀 / 总死亡（与参考图一致）。
+// 对位助攻/对位伤害：接口只有击杀事件，没有伤害/助攻事件，拿不到真值，不展示。
+function duelOpponents(match, scoreboard) {
+  const players = Array.isArray(scoreboard) ? scoreboard : [];
+  const me = String(match?.subject || '');
+  const events = Array.isArray(match?.killEvents) ? match.killEvents : [];
+  const clean = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  return players
+    .filter((p) => p && !p.isSelf && String(p.team) === '敌方')
+    .map((p) => {
+      const sid = String(p.raw?.subject || p.subject || '');
+      const hasSid = Boolean(sid);
+      const kills = hasSid ? events.filter((e) => String(e.killer) === me && String(e.victim) === sid).length : 0;
+      const deaths = hasSid ? events.filter((e) => String(e.victim) === me && String(e.killer) === sid).length : 0;
+      return {
+        name: String(p.name || '—'),
+        agent: p.agent || null,
+        agentId: p.agentId || null,
+        avatar: p.avatar || null,
+        tier: clean(p.tier),
+        rank: rankLabel(p.tier),
+        duelKills: events.length && hasSid ? kills : null,
+        duelDeaths: events.length && hasSid ? deaths : null,
+      };
+    })
+    .sort((a, b) => (b.duelKills || 0) - (a.duelKills || 0) || (b.duelDeaths || 0) - (a.duelDeaths || 0));
+}
+
+// 对位表排序：表头 key 映射到对位字段；name 按中文，其余按数值；null 永远排末尾。
+function sortDuelOpponents(rows, sort) {
+  if (!Array.isArray(rows)) return [];
+  const key = sort?.key;
+  if (!key) return [...rows];
+  const field = key === 'kills' ? 'duelKills' : key === 'deaths' ? 'duelDeaths' : key;
+  const dir = sort?.dir === 'asc' ? 1 : -1;
+  const val = (p) => {
+    if (field === 'name') return String(p?.name || '');
+    const v = p?.[field];
+    return v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+  };
+  return [...rows].sort((a, b) => {
+    const av = val(a), bv = val(b);
+    if (av === null && bv === null) return 0;
+    if (av === null) return 1;   // null 永远末尾，不随升降序翻转
+    if (bv === null) return -1;
+    const cmp = typeof av === 'string' ? av.localeCompare(bv, 'zh') : av - bv;
+    return cmp * dir;
+  });
+}
+
 // 官方点位（callouts）投到热力图同一坐标系，供底图叠加标注用。
 // 坐标走的是 mapPoint（和热力点完全一致：callouts 归一化 → 反对角 → 地图朝向旋转），
 // 所以点位标签与热力点必然对齐，不做任何手工偏移或猜测。
@@ -2050,6 +2180,7 @@ const analytics = {
   calloutPoints, spawnPoints,
   recentPositionModel, stabilityModel, kastPoint, POSITION_WEIGHTS, POSITION_BENCH,
   SEASONS, MODE_LABELS, MODE_ALIASES, SCORED_MODES, rankLabel, TIER_NAMES,
+  sideBreakdown, opponentsFromScoreboard, duelOpponents, sortDuelOpponents, sortScoreboard,
 };
 
 if (typeof module !== 'undefined' && module.exports) module.exports = analytics;

@@ -848,27 +848,70 @@ async function runSmokeTest() {
     fs.writeFileSync(path.join(lightOutputDir, 'smoke-light-drawer.png'), drawerImage.toPNG());
     checks.roundTimeline = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#drawerContent .round-timeline .round-cell').length`);
     await mainWindow.webContents.executeJavaScript(`document.querySelector('#matchDrawer')?.click()`);
-    // 长 ID 必须完整展示，且宽屏按钮能按内容长度放宽抽屉、再收起。
+    // 长 ID 必须完整展示；抽屉默认就是宽屏（十人记分板一次显示完），点一下收起、再点恢复。
     checks.drawerLongId = await mainWindow.webContents.executeJavaScript(`(async () => {
       const row = [...document.querySelectorAll('#recentMatchesTable tbody tr')].find((r) => (r.dataset.match || '').includes('smoke-long-id'));
       if (!row) return { found: false };
       row.click();
-      await new Promise((r) => setTimeout(r, 180));
+      // 等默认宽屏动画（.22s）走完再读宽度，避免读到过渡中间态导致假阴性。
+      const drawer0 = document.querySelector('.match-drawer');
+      let prevW = 0, before = 0;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 60));
+        before = drawer0.getBoundingClientRect().width;
+        if (Math.abs(before - prevW) < 2) break;
+        prevW = before;
+      }
       const shown = document.querySelector('#drawerContent .match-id')?.textContent || '';
       const drawer = document.querySelector('.match-drawer');
-      const before = drawer.getBoundingClientRect().width;
+      const wide = drawer.classList.contains('wide') && before > 1000;
       document.querySelector('#drawerExpandButton').click();
       let after = before;
       for (let i = 0; i < 20; i++) {
         await new Promise((r) => setTimeout(r, 60));
         after = drawer.getBoundingClientRect().width;
-        if (after > before + 100) break;
+        if (after < before - 100) break;
       }
-      const wideClass = drawer.classList.contains('wide');
-      const wide = wideClass && after > before + 100;
+      const narrowed = !drawer.classList.contains('wide') && after < before - 100;
       document.querySelector('#drawerExpandButton').click();
-      await new Promise((r) => setTimeout(r, 460));
-      return { found: true, full: shown.includes('smoke-long-id') && shown.length > 24, wide, restored: !drawer.classList.contains('wide'), diag: { before, after, wideClass, btn: document.querySelector('#drawerExpandButton')?.textContent } };
+      let finalW = 0, prevF = 0;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 60));
+        finalW = drawer.getBoundingClientRect().width;
+        if (Math.abs(finalW - prevF) < 2) break;
+        prevF = finalW;
+      }
+      const restored = drawer.classList.contains('wide') && Math.abs(finalW - before) < 8;
+      return { found: true, full: shown.includes('smoke-long-id') && shown.length > 24, wide, narrowed, restored, diag: { before, after, final: finalW, btn: document.querySelector('#drawerExpandButton')?.textContent } };
+    })()`);
+    // 单场详情改版：COMBAT BREAKDOWN 换成紧凑数据总览；KAST 栏位删除；时间线一行六回合。
+    checks.matchDetailRevamp = await mainWindow.webContents.executeJavaScript(`(() => {
+      const content = document.querySelector('#drawerContent');
+      const text = content?.textContent || '';
+      const ov = document.querySelector('#overviewBody .data-overview');
+      const sides = document.querySelectorAll('#overviewBody .ov-side');
+      const oppHead = document.querySelector('#overviewBody .ov-opp-head');
+      const sideCells = sides[0] ? sides[0].querySelectorAll('.ov-cell').length : 0;
+      const oppHeadText = oppHead?.textContent || '';
+      const duelSortable = oppHead ? oppHead.querySelectorAll('span[data-duel-sort]').length : 0;
+      const sbHead = document.querySelector('#scoreboardBody .scoreboard-table th[data-sort]');
+      const sbHeads = [...document.querySelectorAll('#scoreboardBody .scoreboard-table th')].map((th) => th.textContent.trim());
+      const timeline = document.querySelector('#drawerContent .round-timeline');
+      const cols = timeline ? getComputedStyle(timeline).gridTemplateColumns.split(' ').length : 0;
+      return {
+        overview: !!ov, sides: sides.length,
+        oppCols: oppHead ? oppHead.querySelectorAll('span').length : 0,
+        sideCells,
+        noEconomy: sideCells === 4,
+        duelHead: oppHeadText.includes('对手') && oppHeadText.includes('段位') && oppHeadText.includes('击杀') && oppHeadText.includes('死亡')
+          && !oppHeadText.includes('助攻') && !oppHeadText.includes('伤害'),
+        duelSortable,
+        sbHasTier: sbHeads.some((h) => h.includes('段位')),
+        noCombatBreakdown: !text.includes('COMBAT BREAKDOWN'),
+        noKast: !text.includes('KAST'),
+        timelineSix: cols === 6,
+        diag: { cols, sides: sides.length, oppCols: oppHead ? oppHead.querySelectorAll('span').length : 0, sideCells, oppHeadText, sbHeads },
+      };
     })()`);
     // 单场详情不再重复显示武器表：WeGame 不提供每武器爆头率真值，两个武器区块已一起移除。
     checks.drawerNoWeaponTable = await mainWindow.webContents.executeJavaScript(`(() => {
@@ -1374,7 +1417,7 @@ async function runSmokeTest() {
       await window.valoscope.saveSettings({ theme: 'dark', fontScale: 'normal', compactRows: false, reduceMotion: false });
       return true;
     })()`);
-      checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
+      checks.passed = checks.metricCards === 8 && checks.tempoCards === true && checks.combatDualCards?.dual === true && checks.combatDualCards?.firstDual === true && checks.combatDualCards?.secondDual === true && checks.combatDualCards?.noCombatScore === true && checks.combatDualCards?.hasAcs === true && checks.combatDualCards?.hasRating === true && checks.combatDualCards?.hasKda === true && checks.combatDualCards?.hasKpr === true && checks.combatDualCards?.hasDpr === true && checks.combatDualCards?.hasWin === true && checks.combatDualCards?.hasHs === true && checks.combatDualCards?.acsOk === true && checks.combatDualCards?.ratingOk === true && checks.allModeScope?.ok === true && checks.uiConsolidation?.oneSeasonFilter === true && checks.uiConsolidation?.dataGridColumns === 4 && checks.uiConsolidation?.noDuplicateSettings === true && checks.uiConsolidation?.reportLabel === true && checks.agentNavReset?.ok === true && checks.titlebarBrandRemoved === true && checks.titlebarLayout === true && checks.drawerLongId?.found === true && checks.drawerLongId?.full === true && checks.drawerLongId?.wide === true && checks.drawerLongId?.restored === true && checks.drawerLongId?.narrowed === true && checks.matchDetailRevamp?.overview === true && checks.matchDetailRevamp?.sides === 2 && checks.matchDetailRevamp?.oppCols === 4 && checks.matchDetailRevamp?.noEconomy === true && checks.matchDetailRevamp?.duelHead === true && checks.matchDetailRevamp?.duelSortable === 4 && checks.matchDetailRevamp?.noCombatBreakdown === true && checks.matchDetailRevamp?.noKast === true && checks.matchDetailRevamp?.timelineSix === true && checks.mapCards === 3 && checks.mapPreviewImages === 3 && checks.recentRows === 5 && checks.brandAvatars >= 2
       && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false

@@ -65,6 +65,7 @@ const state = {
   heatmapFlipped: false,
   heatmapShowCallouts: true,
   scoreboards: new Map(),
+  duelSort: { key: null, dir: 'desc' },
 };
 
 // 数据版本号：每次 setState（同步落盘 / 导入 / 演示数据）自增，
@@ -2197,20 +2198,74 @@ function closeMapDetail() {
   }, 220);
 }
 
+// 记分板列定义。KAST 单场无真值、队伍列用背景色表达，两列都不展示。
+const SCOREBOARD_COLS = [
+  { key: 'name', label: '玩家' }, { key: 'agent', label: '英雄' },
+  { key: 'tier', label: '段位' },
+  { key: 'kills', label: 'K / D / A' }, { key: 'kd', label: 'KD' },
+  { key: 'acs', label: 'ACS' }, { key: 'adr', label: 'ADR' },
+  { key: 'hs', label: '爆头率' }, { key: 'rating', label: '表现评分' },
+];
 function scoreboardHtml(result, match) {
   if (!result?.players?.length) {
     return `<div class="scoreboard-note">${esc(result?.message || '当前记录没有完整记分板。重新同步 WeGame 竞技对局后再试。')}</div>`;
   }
   const players = result.players;
   const isWegame = match?.source === 'WeGame' || result?.local === true;
-  return `<div class="table-wrap"><table class="scoreboard-table"><thead><tr><th>玩家</th><th>英雄</th><th>队伍</th><th>K / D / A</th><th>KD</th><th>ACS</th><th>ADR</th><th>KAST</th><th>爆头率</th><th>表现评分</th></tr></thead><tbody>${players.map((p) => {
+  const sort = state.scoreboardSort || { key: null, dir: 'desc' };
+  const rows = A.sortScoreboard(players, sort);
+  const head = SCOREBOARD_COLS.map((c) => {
+    const active = sort.key === c.key;
+    const arrow = active ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : '';
+    return `<th data-sort="${c.key}" class="${active ? 'sorted' : ''}" title="点击按此列排序">${c.label}${arrow}</th>`;
+  }).join('');
+  return `<div class="table-wrap"><table class="scoreboard-table"><thead><tr>${head}</tr></thead><tbody>${rows.map((p) => {
     const agentSrc = agentAsset(p.agent, p.agentId) || p.avatar;
     const agentName = p.agent === '未知英雄' && p.isSelf && match.agent ? match.agent : p.agent;
     const kd = p.deaths > 0 ? (p.kills / p.deaths).toFixed(2) : fmt(p.kills, 2);
-    return `<tr class="${p.isSelf ? 'is-self' : ''}"><td><strong>${esc(p.name)}</strong>${p.isSelf ? ' · 你' : ''}</td><td><div class="agent-cell">${agentSrc ? `<img src="${esc(agentSrc)}" alt=""/>` : ''}<span>${esc(agentName)}</span></div></td><td>${esc(p.team || '—')}</td><td>${p.kills} / ${p.deaths} / ${p.assists}</td><td>${kd}</td><td>${fmt(p.acs, 0)}</td><td>${fmt(p.adr, 0)}</td><td>${fmt(p.kast, 1)}${p.kast === null ? '' : '%'}</td><td>${fmt(p.hs, 1)}${p.hs === null ? '' : '%'}</td><td>${fmt(p.rating, 0)}${p.grade ? `<small> ${esc(p.grade)}</small>` : ''}</td></tr>`;
+    const rowCls = p.isSelf ? 'is-self' : (String(p.team) === '敌方' ? 'team-enemy' : 'team-ally');
+    const tierValue = Number(p.tier) || 0;
+    const rankSrc = rankAsset(tierValue);
+    const rankName = tierValue > 0 ? A.rankLabel(tierValue) : '未定级';
+    const rankCell = `<div class="sb-rank">${rankSrc ? `<img src="${esc(rankSrc)}" alt=""/>` : ''}<span>${esc(rankName)}</span></div>`;
+    return `<tr class="${rowCls}"><td><strong>${esc(p.name)}</strong>${p.isSelf ? ' · 你' : ''}</td><td><div class="agent-cell">${agentSrc ? `<img src="${esc(agentSrc)}" alt=""/>` : ''}<span>${esc(agentName)}</span></div></td><td>${rankCell}</td><td>${p.kills} / ${p.deaths} / ${p.assists}</td><td>${kd}</td><td>${fmt(p.acs, 0)}</td><td>${fmt(p.adr, 0)}</td><td>${fmt(p.hs, 1)}${p.hs === null ? '' : '%'}</td><td>${fmt(p.rating, 0)}${p.grade ? `<small> ${esc(p.grade)}</small>` : ''}</td></tr>`;
   }).join('')}</tbody></table></div><div class="scoreboard-note" style="margin-top:12px">${isWegame
-    ? '记分板来自 WeGame 逐回合数据：击杀 / 死亡 / 助攻 / 队伍 / 英雄为真值；单场 KAST WeGame 不提供，显示「—」不估算。'
-    : `记分板来自 ${esc(match.source || '战绩数据')}。缺失项显示「—」，不估算。`}</div>`;
+    ? '记分板来自 WeGame 逐回合数据：击杀 / 死亡 / 助攻 / 英雄 / 段位为真值。绿底=我方、红底=敌方、黄底=你；点击表头可排序。'
+    : `记分板来自 ${esc(match.source || '战绩数据')}。缺失项显示「—」，不估算；点击表头可排序。`}</div>`;
+}
+
+// 紧凑数据总览：攻/守分项 + 对位数据（对齐参考图版式）。
+// 对位口径：击杀=我击杀该对手次数，死亡=该对手击杀我的次数（逐回合击杀事件重算）。
+// 对位助攻/伤害接口无事件明细，拿不到真值，不展示；经济同理删栏。
+function dataOverviewHtml(match, result) {
+  const sides = A.sideBreakdown(match);
+  const allOpponents = A.duelOpponents(match, result?.players || match?.scoreboard);
+  const duelSort = state.duelSort || { key: null, dir: 'desc' };
+  const opponents = A.sortDuelOpponents(allOpponents, duelSort);
+  const sideRow = (label, s, cls) => `<div class="ov-side ${cls}"><div class="ov-side-label">${label}</div>`
+    + `<div class="ov-cell"><span>击杀</span><strong>${s.kills}</strong></div>`
+    + `<div class="ov-cell"><span>死亡</span><strong>${s.deaths}</strong></div>`
+    + `<div class="ov-cell"><span>助攻</span><strong>${s.assists}</strong></div>`
+    + `<div class="ov-cell"><span>回合伤害</span><strong>${s.damagePerRound === null ? '—' : s.damagePerRound}</strong></div></div>`;
+  const duelHead = [['name', '对手'], ['tier', '段位'], ['kills', '击杀'], ['deaths', '死亡']].map(([key, label]) => {
+    const active = duelSort.key === key;
+    const arrow = active ? (duelSort.dir === 'asc' ? ' ↑' : ' ↓') : '';
+    return `<span data-duel-sort="${key}" class="${active ? 'sorted' : ''}" title="点击排序">${label}${arrow}</span>`;
+  }).join('');
+  const oppRows = opponents.length ? opponents.map((p) => {
+    const agentSrc = agentAsset(p.agent, p.agentId) || p.avatar;
+    const tier = Number(p.tier) || 0;
+    const rankSrc = rankAsset(tier);
+    const rankName = tier > 0 ? A.rankLabel(tier) : '未定级';
+    return `<div class="ov-opp-row"><div class="ov-opp-name">${agentSrc ? `<img src="${esc(agentSrc)}" alt=""/>` : ''}<span>${esc(p.name)}</span></div>`
+      + `<div class="ov-opp-rank">${rankSrc ? `<img src="${esc(rankSrc)}" alt=""/>` : ''}<span>${esc(rankName)}</span></div>`
+      + `<div>${p.duelKills === null ? '—' : p.duelKills}</div>`
+      + `<div>${p.duelDeaths === null ? '—' : p.duelDeaths}</div></div>`;
+  }).join('') : '<div class="scoreboard-note">读取记分板后显示对位数据。</div>';
+  return `<div class="data-overview">${sideRow('进攻', sides.attack, 'atk')}${sideRow('防守', sides.defense, 'def')}`
+    + `<div class="ov-opp-head">${duelHead}</div>`
+    + `<div class="ov-opp-list">${oppRows}</div>`
+    + `<div class="scoreboard-note" style="margin-top:8px">回合伤害=该阵营每回合平均伤害（逐回合真值聚合）；击杀/死亡为对位数据：我对该对手的击杀数、该对手对我的击杀数（逐回合击杀事件重算）。点击表头可按该列排序。对位助攻/伤害及经济 WeGame 不提供逐事件明细，不估算。</div></div>`;
 }
 
 function roundTimelineHtml(match) {
@@ -2238,18 +2293,16 @@ async function openMatch(id) {
   if (!match) return;
   const src = mapAsset(match.map, match.mapId);
   const agentSrc = agentAsset(match.agent, match.agentId);
-  const kd = match.deaths > 0 ? match.kills / match.deaths : match.kills;
-  const kda = (match.kills + match.assists) / Math.max(1, match.deaths);
-  const stats = [
-    ['KD', kd.toFixed(2)], ['KDA', kda.toFixed(2)], ['ACS', fmt(match.acs, 0)],
-    ['ADR', fmt(match.adr, 0)],
-    ['爆头率', fmt(match.hs, 1, '—') + (match.hs === null ? '' : '%')],
-    ['KAST', fmt(match.kast, 1, '—') + (match.kast === null ? '' : '%')],
-    ['表现评分', fmt(match.rating, 0)],
-    ['首杀', match.firstKills], ['下包', match.plants], ['拆包', match.defuses], ['回合差', `${match.roundsWon} : ${match.roundsLost}`],
-  ];
-  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">COMBAT BREAKDOWN</div><div class="drawer-grid">${stats.map(([label, value]) => `<div><span>${label}</span><strong>${value}</strong></div>`).join('')}</div>${roundTimelineHtml(match)}<div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${match.source === 'WeGame' ? '正在读取本机保存的十人记分板…' : '同步 WeGame 竞技对局后可读取十人记分板。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
+  state.scoreboardSort = { key: null, dir: 'desc' };
+  state.duelSort = { key: null, dir: 'desc' };
+  state.activeScoreboard = null;
+  $('#drawerContent').innerHTML = `<div class="drawer-hero">${src ? `<img src="${src}" alt=""/>` : ''}<div class="drawer-hero-copy"><h2>${esc(match.map)}</h2><span>${esc(A.formatDate(match.startedAt))} · ${esc(match.modeLabel)}</span></div></div><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px"><div class="agent-main">${agentSrc ? `<img class="agent-portrait" src="${agentSrc}" alt=""/>` : ''}<div><strong>${esc(match.agent)}</strong><span>本局使用英雄</span></div></div>${resultBadge(match.outcome)}</div><div class="drawer-score"><div><span>击杀</span><strong>${match.kills}</strong></div><div><span>死亡</span><strong>${match.deaths}</strong></div><div><span>助攻</span><strong>${match.assists}</strong></div></div><div class="drawer-section-title">DATA OVERVIEW · 数据总览</div><div id="overviewBody">${dataOverviewHtml(match, null)}</div>${roundTimelineHtml(match)}<div class="drawer-section-title">FULL SCOREBOARD</div><div id="scoreboardBody"><div class="scoreboard-note">${match.source === 'WeGame' ? '正在读取本机保存的十人记分板…' : '同步 WeGame 竞技对局后可读取十人记分板。'}</div></div><div class="drawer-section-title">MATCH INFO</div><div class="drawer-grid"><div><span>数据来源</span><strong>${esc(match.source || '本地导入')}</strong></div><div><span>对局编号</span><strong class="match-id">${esc(match.id || '—')}</strong></div></div>`;
   openModal('matchDrawer');
+  // 默认宽屏打开：十人记分板一次显示完，不用拖底部滚动条。
+  const drawerEl = $('#matchDrawer .match-drawer');
+  drawerEl?.classList.add('wide');
+  const expandBtn = $('#drawerExpandButton');
+  if (expandBtn) { expandBtn.textContent = '收起'; expandBtn.title = '恢复默认宽度'; }
   hydrateIcons($('#drawerContent'));
   // WeGame 单码的记分板已随同步存到本地，不需要任何第二个登录态。
   try {
@@ -2264,7 +2317,9 @@ async function openMatch(id) {
       if (idx >= 0) state.data.matches[idx] = result.match;
     }
     const freshMatch = result?.match || match;
+    state.activeScoreboard = { result, match: freshMatch };
     if (!$('#matchDrawer').hidden && $('#scoreboardBody')) $('#scoreboardBody').innerHTML = scoreboardHtml(result, freshMatch);
+    if (!$('#matchDrawer').hidden && $('#overviewBody')) $('#overviewBody').innerHTML = dataOverviewHtml(freshMatch, result);
   } catch (error) {
     if ($('#scoreboardBody')) $('#scoreboardBody').innerHTML = `<div class="scoreboard-note">无法读取完整记分板：${esc(error.message || '请稍后重试')}</div>`;
   }
@@ -2377,6 +2432,24 @@ function bindEvents() {
     }
     const close = event.target.closest('[data-close]');
     if (close) closeModal(close.dataset.close);
+    const sortTh = event.target.closest('.scoreboard-table th[data-sort]');
+    if (sortTh && state.activeScoreboard) {
+      const key = sortTh.dataset.sort;
+      const cur = state.scoreboardSort || { key: null, dir: 'desc' };
+      state.scoreboardSort = { key, dir: cur.key === key && cur.dir === 'desc' ? 'asc' : 'desc' };
+      const body = $('#scoreboardBody');
+      if (body) body.innerHTML = scoreboardHtml(state.activeScoreboard.result, state.activeScoreboard.match);
+      return;
+    }
+    const duelTh = event.target.closest('.ov-opp-head span[data-duel-sort]');
+    if (duelTh && state.activeScoreboard) {
+      const key = duelTh.dataset.duelSort;
+      const cur = state.duelSort || { key: null, dir: 'desc' };
+      state.duelSort = { key, dir: cur.key === key && cur.dir === 'desc' ? 'asc' : 'desc' };
+      const body = $('#overviewBody');
+      if (body) body.innerHTML = dataOverviewHtml(state.activeScoreboard.match, state.activeScoreboard.result);
+      return;
+    }
     const expand = event.target.closest('#drawerExpandButton');
     if (expand) {
       const drawer = expand.closest('.match-drawer');
