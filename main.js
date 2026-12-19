@@ -287,6 +287,16 @@ async function runSmokeTest() {
       wegame.absorbTiming(c2, {}, new (require('./core/wegame').CookieJar)({ ct: 'smoke-cookie-ct' }));
       return fromInfo && c2.ct === 'smoke-cookie-ct';
     })();
+    // 回归：QQ 网页扫码没有 ct 时，长效会话 qqSession 必须被认作可续期凭据，
+    // 否则短票 30 分钟过期后又要每天重扫。这是重启后过期的真正解药。
+    checks.wegameQqSessionRenewable = (() => {
+      const sess = { uin: '12345', sig: 'pskey' };
+      const due = wegame.isRefreshDue({ tgp_ticket: 't', qqSession: sess, authRefreshedAt: 1, refresh_wt_span: 1800 });
+      const delay = wegame.refreshDelayMs({ tgp_ticket: 't', qqSession: sess });
+      const noCtOk = delay !== null;
+      const info = wegame.qqLoginInfo('12345', 'pskey', 'skey');
+      return due === true && noCtOk && info.sig === 'pskey' && info.qqinfo_ext?.[0]?.sig === 'skey';
+    })();
     // 回归：同步超出 roundDetailLimit 的竞技场次 incoming 事件为空，不得洗掉历史热力图坐标。
     checks.mergeKeepsHeatEvents = (() => {
       const old = { id: 'smoke-heat', startedAt: '2026-11-01T12:00:00Z', subject: 's', killEvents: [{ roundNum: 1, x: 0.4 }], roundLog: [{ round_num: 1 }] };
@@ -1334,7 +1344,7 @@ async function runSmokeTest() {
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
-      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.mergeKeepsHeatEvents === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
+      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.wegameQqSessionRenewable === true && checks.mergeKeepsHeatEvents === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
@@ -1489,10 +1499,11 @@ function scheduleWegameRefresh() {
 async function refreshWegameCredential(reason = 'manual') {
   if (smokeMode || wegameRefreshBusy || wegameSyncBusy > 0) return null;
   const credential = getWegameCredential();
-  // 没有 ct 就永远无法无感续期；把原因写进 auth 日志，避免又变成"为什么老过期"的悬案。
+  // 没有 ct 也没有 QQ 长效会话就无从续期；把原因写进 auth 日志，避免又变成"为什么老过期"的悬案。
   // 注意：这里只写布尔标志和时效字段，绝不写票据内容。
-  if (!credential?.ct || credential.needsRelogin) {
-    writeAuthLog(`skip refresh (${reason}) noCt=${!credential?.ct} needsRelogin=${Boolean(credential?.needsRelogin)} hasTicket=${Boolean(credential?.tgp_ticket)} daysLeft=${credential?.expires ? Math.round((Number(credential.expires) || 0) / 86400) : '?'}`);
+  const renewable = Boolean(credential?.ct || credential?.qqSession);
+  if (!renewable || credential.needsRelogin) {
+    writeAuthLog(`skip refresh (${reason}) noCt=${!credential?.ct} hasQqSession=${Boolean(credential?.qqSession)} needsRelogin=${Boolean(credential?.needsRelogin)} hasTicket=${Boolean(credential?.tgp_ticket)} daysLeft=${credential?.expires ? Math.round((Number(credential.expires) || 0) / 86400) : '?'}`);
     return null;
   }
   wegameRefreshBusy = true;
@@ -1668,11 +1679,12 @@ function registerIpc() {
               send('app:dataChanged', store.switchAccount(nextSubject, { label: role?.name || 'WeGame 账号' }));
             }
             store.setWegameCredential(credential);
-            writeAuthLog(`login ok (${provider}) hasCt=${Boolean(credential.ct)} wt_span=${credential.refresh_wt_span || '?'} ct_span=${credential.refresh_ct_span || '?'}`);
-            if (!credential.ct) {
-              // 没有续期票据 = 本次授权只能撑到短票到期，重启后会再次要求扫码。
-              // 记下来，方便日后一眼看出是不是换票接口又变了；不阻塞登录，短票当下仍可用。
-              writeAuthLog('login WITHOUT ct: auto-refresh will NOT work; user will need to re-scan after short ticket expires');
+            const hasQqSession = Boolean(credential.qqSession?.uin && credential.qqSession?.sig);
+            writeAuthLog(`login ok (${provider}) hasCt=${Boolean(credential.ct)} hasQqSession=${hasQqSession} wt_span=${credential.refresh_wt_span || '?'} ct_span=${credential.refresh_ct_span || '?'}`);
+            if (!credential.ct && !hasQqSession) {
+              // 既没有 ct 也没有 QQ 长效会话 = 本次授权只能撑到短票到期，重启后会再次要求扫码。
+              // 微信扫码目前没有可复用的长效凭据，记下来便于诊断；不阻塞登录，短票当下仍可用。
+              writeAuthLog('login WITHOUT renewable credential: auto-refresh will NOT work; user will need to re-scan after short ticket expires');
             }
             if (nextSubject) store.saveState({ wegameSubject: nextSubject });
           } catch {

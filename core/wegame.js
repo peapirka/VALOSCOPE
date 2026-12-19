@@ -410,6 +410,13 @@ async function pollQrQq(session, { signal } = {}) {
   return { status: 'scanned' };
 }
 
+// QQ 登录会话统一构造：首次换票与后续静默重登都走这里，避免两处 login_info 漂移。
+function qqLoginInfo(uin, sig, skey) {
+  const info = { qq_info_type: 6, uin, sig };
+  if (skey && skey !== sig) info.qqinfo_ext = [{ qq_info_type: 3, sig: skey }];
+  return info;
+}
+
 // QQ 换票：跟随成功回调跳转，收集 p_uin/p_skey 后调 login_by_qq 换 tgp_ticket。
 async function exchangeTicketQq(session, redirectUrl) {
   try {
@@ -440,13 +447,11 @@ async function exchangeTicketQq(session, redirectUrl) {
     }
     const wegameJar = new CookieJar();
     await httpGet(WEGAME_HOME, { jar: wegameJar, timeout: 25000 });
-    const loginInfo = { qq_info_type: 6, uin, sig };
     const skey = jar.get('skey') || jar.get('pskey') || '';
-    if (skey && skey !== sig) loginInfo.qqinfo_ext = [{ qq_info_type: 3, sig: skey }];
     const payload = {
       clienttype: QQ_CLIENT_TYPE, mappid: '10001', mcode: '',
       config_params: { lang_type: 0 },
-      login_info: loginInfo,
+      login_info: qqLoginInfo(uin, sig, skey),
     };
     const response = await httpPost(LOGIN_BY_QQ, {
       body: payload, jar: wegameJar,
@@ -476,6 +481,10 @@ async function exchangeTicketQq(session, redirectUrl) {
     credential.savedAt = now * 1000;
     credential.authRefreshedAt = now;
     credential.needsRelogin = false;
+    // QQ 网页扫码拿不到续期票据 ct，但换票链路里的 uin/sig(p_skey)/skey 是长效会话凭据：
+    // 短票过期后用它们重新走一次 login_by_qq 就能静默换新票，不必每天重扫。
+    // 三者齐全才保存，避免半截凭据导致重登失败还被误判成授权失效。
+    if (uin && sig) credential.qqSession = { uin, sig, skey, savedAt: now * 1000 };
     return credential;
   } catch (error) {
     if (error instanceof WegameError) throw error;
@@ -512,9 +521,77 @@ function nextRefreshAt(now, span, key = '') {
   return now + Math.max(300, Math.min(Math.floor(seconds * (0.65 + delta)), Math.floor(seconds * 0.9)));
 }
 
-// 短票据 tgp_ticket 会过期，用 ct 无感续期；失败时明确要求重新扫码。
+// QQ 网页扫码拿不到 ct，但换票时的 uin/sig(p_skey)/skey 是长效会话凭据。
+// 用它们重新走一次 login_by_qq 换全新 tgp_ticket，实现重启后无感续期、不必每天重扫。
+// 这条路径在别处登录把 QQ 会话挤掉时会失败，届时按授权失效处理、提示重扫。
+async function renewByQqSession(credential, accountKey = '') {
+  const session = credential?.qqSession;
+  if (!session?.uin || !session?.sig) {
+    const error = new WegameError('QQ 会话凭据不完整，请重新扫码授权。', true);
+    error.detail = { reason: 'no_qq_session' };
+    throw error;
+  }
+  const jar = new CookieJar();
+  await httpGet(WEGAME_HOME, { jar, timeout: 25000 });
+  const payload = {
+    clienttype: QQ_CLIENT_TYPE, mappid: '10001', mcode: '',
+    config_params: { lang_type: 0 },
+    login_info: qqLoginInfo(session.uin, session.sig, session.skey),
+  };
+  const response = await httpPost(LOGIN_BY_QQ, {
+    body: payload, jar, headers: { origin: 'https://www.wegame.com.cn', referer: CALLBACK },
+  });
+  const detail = { status: response.status, via: 'qqSession' };
+  if (response.status !== 200) {
+    const error = new WegameError('QQ 会话续期失败，请重新扫码授权。', true);
+    error.detail = detail;
+    throw error;
+  }
+  let body;
+  try { body = await response.json(); }
+  catch { throw new WegameError('QQ 会话续期返回异常。', true); }
+  if (String(body?.code) !== '0') {
+    const error = new WegameError('QQ 登录态已失效，请重新扫码授权。', true);
+    error.detail = { ...detail, code: body?.code };
+    throw error;
+  }
+  const data = body?.data || {};
+  if (![undefined, null, 0, '0'].includes(data.error_code) || ![undefined, null, 0, '0'].includes(data.result)) {
+    const error = new WegameError('QQ 会话续期票据无效，请重新扫码授权。', true);
+    error.detail = { ...detail, errorCode: data.error_code, result: data.result };
+    throw error;
+  }
+  const fallback = {
+    tgp_id: data.user_id, tgp_ticket: data.wt, tgp_env: data.env,
+    tgp_user_type: data.third_type, tgp_third_openid: data.third_openid,
+  };
+  const next = { ...credential };
+  for (const key of CREDENTIAL_COOKIE_KEYS) {
+    const value = jar.get(key) || fallback[key];
+    if (value !== undefined && value !== null && String(value) !== '') next[key] = String(value);
+  }
+  absorbTiming(next, data, jar);
+  if (!next.tgp_ticket || !next.tgp_id) {
+    const error = new WegameError('QQ 会话续期没有返回有效票据，请重新扫码授权。', true);
+    error.detail = detail;
+    throw error;
+  }
+  const now = nowSeconds();
+  next.authRefreshedAt = now;
+  next.savedAt = now * 1000;
+  next.needsRelogin = false;
+  next.qqSession = session; // 长效会话保住，供下次继续续期
+  next.nextRefreshAt = nextRefreshAt(now, next.refresh_wt_span, accountKey);
+  return next;
+}
+
+// 短票据 tgp_ticket 会过期：优先用 ct 无感续期，没有 ct 时用 QQ 长效会话静默重登。
+// 两条路都不通时原样返回，由上层判定是否要求重新扫码。
 async function refreshTicket(credential, accountKey = '') {
-  if (!credential?.ct) return credential;
+  if (!credential?.ct) {
+    if (credential?.qqSession) return renewByQqSession(credential, accountKey);
+    return credential;
+  }
   const jar = CookieJar.from(Object.fromEntries(CREDENTIAL_COOKIE_KEYS
     .filter((key) => credential[key]).map((key) => [key, String(credential[key])])));
   const payload = {
@@ -562,7 +639,7 @@ async function refreshTicket(credential, accountKey = '') {
 }
 
 function isRefreshDue(credential) {
-  if (!credential?.ct) return false;
+  if (!credential?.ct && !credential?.qqSession) return false;
   const scheduled = Number(credential.nextRefreshAt);
   if (scheduled) return Date.now() >= scheduled * 1000;
   if (!credential.authRefreshedAt) return true;
@@ -575,7 +652,7 @@ function isRefreshDue(credential) {
 const AUTO_REFRESH_MIN_MS = 5 * 1000;
 const AUTO_REFRESH_MAX_MS = 25 * 60 * 1000;
 function refreshDelayMs(credential, now = Date.now()) {
-  if (!credential?.ct || credential.needsRelogin) return null;
+  if ((!credential?.ct && !credential?.qqSession) || credential.needsRelogin) return null;
   const span = Math.max(600, Number(credential.refresh_wt_span) || 1800) * 1000;
   const scheduled = Number(credential.nextRefreshAt);
   const target = Number.isFinite(scheduled) && scheduled > 0
@@ -1288,6 +1365,7 @@ function credentialStatus(credential) {
 module.exports = {
   WegameError, CookieJar, createQr, pollQr, exchangeTicket, refreshTicket,
   createQrQq, pollQrQq, exchangeTicketQq, calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
+  renewByQqSession, qqLoginInfo,
   isRefreshDue, refreshDelayMs, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
   credentialStatus, expiresAtOf, absorbTiming, pickTimingValue, summarizeCareerSeasons, GAMEINFO_URL,
   loadGameInfo, buildAssetNames, getBattleList, battleCursor, getBattleDetail, getRoundList, getRoundDetail,

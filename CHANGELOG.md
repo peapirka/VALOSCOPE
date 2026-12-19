@@ -1,6 +1,15 @@
 # 更新日志
 
-本项目的所有值得注意的变化都会记录在这里。当前版本：**v1.48.2**（2026-12-18）。
+本项目的所有值得注意的变化都会记录在这里。当前版本：**v1.48.3**（2026-12-19）。
+
+---
+
+## v1.48.3 · 2026-12-19 · 修复 WeGame 每天都要重新扫码
+
+- **根因纠正**：v1.48.1 以为换票响应里 ct 藏在 ct_info/Cookie，三级兜底即可。实测日志连续 `login WITHOUT ct`——WeGame 网页扫码**根本不下发 ct**，短票 30 分钟过期后无从续期，只能天天重扫。业务接口响应零 Set-Cookie、refresh 接口空 ct 报「票据解密失败」，两条捷径均堵死。
+- **正解**：QQ 扫码换票时把长效会话凭据 `uin / p_skey / skey` 存进 `credential.qqSession`；新增 `renewByQqSession` 用它们静默重走 `login_by_qq` 换新票。`refreshTicket`/`isRefreshDue`/`refreshDelayMs`/主进程续期守卫四处都认 qqSession，ct 路径保留互为兜底。
+- **一次性代价**：当前已存凭据无 qqSession，需重扫一次才会写入，之后自动续期。微信扫码拿不到同类长效凭据，仍可能需重扫。
+- 单测 157 项全过（新增 4 项）；冒烟新增 `wegameQqSessionRenewable` 守护，源码与产物两遍全绿、零渲染错误。
 
 ---
 

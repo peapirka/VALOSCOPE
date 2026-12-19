@@ -6,6 +6,7 @@ const {
   buildAssetNames, battleToRawMatch, scoreboardFromDetail, getBattleList, eventCoords,
   calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
   createQrQq, pollQrQq, exchangeTicketQq, absorbTiming, pickTimingValue,
+  renewByQqSession, qqLoginInfo,
 } = require('./wegame');
 
 test('cookie jar absorbs set-cookie and builds the request header', () => {
@@ -300,6 +301,10 @@ test('QQ QR flow: create -> poll -> exchange returns a usable credential', async
     assert.equal(credential.tgp_ticket, 'qq-ticket');
     assert.equal(credential.ct, 'ct-q');
     assert.ok(credential.savedAt);
+    // QQ 网页扫码拿不到 ct 时，长效会话凭据必须存下来供重启后静默重登。
+    assert.ok(credential.qqSession, 'QQ 换票应保存 qqSession');
+    assert.equal(credential.qqSession.uin, '9999');
+    assert.equal(credential.qqSession.sig, '@sig');
   } finally {
     global.fetch = originalFetch;
   }
@@ -576,4 +581,88 @@ test('career KD divides summed kills by summed deaths instead of averaging ratio
     { games: 10, wins: 4, kda: 1.565 },
   ]);
   assert.equal(noTotals.kd, null);
+});
+
+test('qqLoginInfo uses p_skey as sig and keeps skey as qqinfo_ext', () => {
+  const info = qqLoginInfo('12345', '@pskey', '@skey');
+  assert.equal(info.qq_info_type, 6);
+  assert.equal(info.uin, '12345');
+  assert.equal(info.sig, '@pskey');
+  assert.equal(info.qqinfo_ext.length, 1);
+  assert.equal(info.qqinfo_ext[0].sig, '@skey');
+  const same = qqLoginInfo('12345', '@sig', '@sig');
+  assert.equal(same.qqinfo_ext, undefined);
+});
+
+test('isRefreshDue and refreshDelayMs treat qqSession as renewable without ct', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const sess = { uin: '12345', sig: '@pskey' };
+  assert.equal(isRefreshDue({ tgp_ticket: 't', qqSession: sess, authRefreshedAt: now - 2000, refresh_wt_span: 1800 }), true);
+  assert.equal(isRefreshDue({ tgp_ticket: 't', qqSession: sess, authRefreshedAt: now, refresh_wt_span: 1800 }), false);
+  assert.notEqual(refreshDelayMs({ tgp_ticket: 't', qqSession: sess }), null);
+  assert.equal(refreshDelayMs({ tgp_ticket: 't', qqSession: sess, needsRelogin: true }), null);
+  assert.equal(refreshDelayMs({ tgp_ticket: 't' }), null);
+});
+
+test('renewByQqSession silently re-logins and returns a fresh ticket', async () => {
+  const originalFetch = global.fetch;
+  const seen = [];
+  global.fetch = async (url, options = {}) => {
+    const u = String(url);
+    seen.push(u);
+    if (u.includes('/helper/valorant/')) return new Response('<html>home</html>', { status: 200 });
+    if (u.includes('login_by_qq')) {
+      const body = JSON.parse(options.body);
+      assert.equal(body.login_info.uin, '12345');
+      assert.equal(body.login_info.sig, '@pskey');
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          user_id: 12345, wt: 'fresh-ticket', env: 'online',
+          result: 0, error_code: 0, refresh_wt_span: 1800, refresh_ct_span: 21600,
+        },
+      }), { status: 200, headers: { 'set-cookie': 'tgp_id=12345; Path=/' } });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    const credential = {
+      tgp_ticket: 'old-ticket', tgp_id: '12345',
+      qqSession: { uin: '12345', sig: '@pskey', skey: '@skey', savedAt: 1 },
+      savedAt: 1, authRefreshedAt: 1,
+    };
+    const next = await renewByQqSession(credential, 'testkey');
+    assert.equal(next.tgp_ticket, 'fresh-ticket');
+    assert.equal(next.needsRelogin, false);
+    assert.ok(next.authRefreshedAt > 1);
+    assert.ok(next.nextRefreshAt > 0);
+    assert.equal(next.qqSession.sig, '@pskey');
+    assert.ok(seen.some((u) => u.includes('login_by_qq')));
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('renewByQqSession rejects when QQ session was invalidated', async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/helper/valorant/')) return new Response('<html>home</html>', { status: 200 });
+    if (u.includes('login_by_qq')) {
+      return new Response(JSON.stringify({ code: 0, data: { result: 11001, error_code: 8010063, errmsg: '会话失效' } }), { status: 200 });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    await assert.rejects(
+      () => renewByQqSession({ qqSession: { uin: '1', sig: 'x' } }),
+      (err) => err instanceof WegameError && err.authInvalid === true,
+    );
+    await assert.rejects(
+      () => renewByQqSession({ tgp_ticket: 't' }),
+      (err) => err instanceof WegameError && err.detail?.reason === 'no_qq_session',
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
 });
