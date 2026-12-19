@@ -278,6 +278,9 @@ function normalizeMatch(raw, index = 0, subjectHint = '') {
     kills, deaths, assists,
     acs: directAcs,
     acsEstimated: Boolean(raw.acsEstimated),
+    // ACS 来源标记：official=接口原值 / legacy-rounds=逐回合复现 / legacy-totals=总量近似。
+    acsSource: raw.acsSource || null,
+    acsOfficial: Boolean(raw.acsOfficial),
     adr: directAdr,
     adrEstimated: false,
     kast: directKast,
@@ -430,6 +433,9 @@ function migrateStoredMatches(matches, { source = 'WeGame' } = {}) {
       hs: keepTrue('hs', 'hsEstimated'),
       rating,
       acsEstimated,
+      // 迁移不能丢掉已落盘的 ACS 来源标记（官方原值 / 逐回合复现 / 总量近似）。
+      acsSource: match.acsSource || null,
+      acsOfficial: Boolean(match.acsOfficial),
       adrEstimated: false, kastEstimated: false, hsEstimated: false, ratingEstimated: false,
     };
     // 本地真值以已落盘数据为准；只有落盘缺失时才回退到 fresh 里的值。
@@ -656,7 +662,7 @@ function sameTierBaseline(matches) {
     const rates = rateSummary(rows);
     result[tier] = {
       count: rows.length,
-      acs: weightedMean(rows, 'acs'), adr: weightedMean(rows, 'adr'),
+      acs: mean(rows, 'acs'), adr: weightedMean(rows, 'adr'),
       kast: mean(rows, 'kast'), hs: mean(rows, 'hs'),
       kd: kd(rows), kda: kda(rows), winRate: winRate(rows),
       kdr: rates.kdr, kpr: rates.kpr, dpr: rates.dpr,
@@ -878,7 +884,8 @@ function summarizeBase(matches) {
   return {
     count: matches.length, wins, losses, winRate: winRate(matches),
     kd: kd(matches), kda: kda(matches),
-    acs: weightedMean(matches, 'acs'), adr: weightedMean(matches, 'adr'),
+    // ACS 按用户规格：各图 ACS 算术平均，不是把战斗分求和再除总回合（那是 weightedMean）。
+    acs: mean(matches, 'acs'), adr: weightedMean(matches, 'adr'),
     kast: mean(matches, 'kast'), hs: mean(matches, 'hs'), rating: mean(matches, 'rating'),
     firstKills: firstKillSummary(matches),
     rates: rateSummary(matches),
@@ -910,11 +917,18 @@ function summarize(matches) {
     avgKills: mean(matches, 'kills') || 0,
     avgDeaths: mean(matches, 'deaths') || 0,
     avgAssists: mean(matches, 'assists') || 0,
-    acs: weightedMean(matches, 'acs'), adr: weightedMean(matches, 'adr'),
+    // ACS 各场算术平均（多图系列赛口径），ADR 仍按回合加权。
+    acs: mean(matches, 'acs'), adr: weightedMean(matches, 'adr'),
     kast: mean(matches, 'kast'), hs: mean(matches, 'hs'),
     rating: mean(matches, 'rating'),
     samples: sampleCounts(matches),
     acsEstimated: matches.length > 0 && matches.every((m) => m.acsEstimated),
+    // ACS 来源汇总：全部场次都是官方原值才标 official，否则按估算复现口径展示。
+    acsOfficial: matches.length > 0 && matches.every((m) => m.acsOfficial === true),
+    acsSource: matches.length > 0 && matches.every((m) => m.acsSource === 'official')
+      ? 'official'
+      : (matches.some((m) => m.acsSource === 'legacy-rounds') ? 'legacy-rounds'
+        : (matches.some((m) => m.acsSource === 'legacy-totals') ? 'legacy-totals' : null)),
     adrEstimated: matches.length > 0 && matches.every((m) => m.adrEstimated),
     kastEstimated: matches.length > 0 && matches.every((m) => m.kastEstimated),
     hsEstimated: matches.length === 0 || matches.every((m) => m.hsEstimated),

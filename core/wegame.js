@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizePlayer } = require('./analytics');
+const ACS = require('./acs');
 
 // WeGame（tgp_ticket）授权与生涯赛幕接口。
 // 与掌瓦 mval 是两套独立登录态：掌瓦扫码只覆盖近 2 个月对战列表；
@@ -1288,6 +1289,8 @@ async function syncBattles(credential, {
           if (row) {
             row.kills = self ? Number(self.kill) || 0 : null;
             row.damage = self ? Number(self.score) || 0 : null;
+            // 逐回合助攻数（接口真值）：legacy ACS 复现需要它，旧版解析时丢弃了。
+            row.assists = self ? Number(self.assist) || 0 : null;
             row.deaths = roundEvents.filter((ev) => String(ev.victim) === String(resolved.subject)).length;
             if (firstKill) {
               row.firstKill = String(firstKill.killer) === String(resolved.subject) ? 1 : 0;

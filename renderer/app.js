@@ -466,19 +466,25 @@ function renderOverview() {
     ? ` · 同段位均值 ${baseline[key].toFixed(digits)}${unit}（${baseline.count} 场）` : '';
   const kastInfo = effectiveKast(s, matches);
   const kast = kastInfo.value;
-  // ACS = WeGame 每回合战斗分（performanceScore），几百量级。
+  // ACS 口径：官方原值优先，取不到则 legacy 逐回合复现（或总量近似）。
   // 不再展示 statsScore（单场总战斗分，几千）——那不是 ACS，显示成六千多会误导。
+  const acsOfficial = s.acsOfficial === true;
+  const acsSourceLabel = acsOfficial ? '官方原值' : '估算复现';
+  const acsSourceTag = `<span class="acs-source-tag ${acsOfficial ? 'official' : 'legacy'}" title="${acsOfficial ? '官方 ACS 原值，直接展示' : '估算复现，不保证和官方完全一致'}">${acsSourceLabel}</span>`;
+  const acsTitle = acsOfficial
+    ? 'ACS 为接口返回的官方原值，直接展示'
+    : 'ACS 为 legacy 社区模型复现：Σ每回合(伤害 + 击杀基础分[存活敌5/4/3/2/1→150/130/110/90/70] + 多杀每多一杀+50 + 助攻每个+25) ÷ 参与回合数，四舍五入；助攻按总数近似，无法剔除伤害型，不保证和官方完全一致';
   const kastNote = kast === null ? kastInfo.source
     : `${kast >= 75 ? '强项 · 交火参与充分' : kast >= 65 ? '交火参与稳定' : '偏低 · 注意补枪与沟通'} · ${kastInfo.source}`;
   const metrics = [
     {
-      label: '表现评分 / ACS', title: '表现分为综合评价（WeGame performanceScore 真值，13.06 起取代 ACS，几百量级）；ACS 更能代表对于击杀的贡献值，按伤害/击杀/助攻真值派生',
+      label: '表现评分 / ACS', title: '表现分为综合评价（WeGame performanceScore 真值，13.06 起取代 ACS，几百量级）；ACS 口径见副值说明',
       value: fmt(s.rating, 0), unit: '评分',
       secondary: {
         value: fmt(s.acs, 0), unit: 'ACS',
-        title: 'ACS 更能代表对于击杀的贡献值：按 WeGame 真值（伤害 + 击杀 110 + 助攻 25 + 多杀 50）÷回合派生，非官方直给',
+        title: acsTitle,
       },
-      sub: `${s.samples.rating || 0} 场表现评分真值${s.samples.acs ? ` · ${s.samples.acs} 场 ACS 派生` : ''}${ref('rating', 0)}${s.acsDelta === null ? '' : ` · 较前 5 场${s.acsDelta >= 0 ? '+' : ''}${s.acsDelta.toFixed(1)}`}`,
+      sub: `${s.samples.rating || 0} 场表现评分真值${s.samples.acs ? ` · ${s.samples.acs} 场 ACS 统计` : ''}${ref('rating', 0)}${s.acsDelta === null ? '' : ` · 较前 5 场${s.acsDelta >= 0 ? '+' : ''}${s.acsDelta.toFixed(1)}`} ${acsSourceTag}`,
       icon: 'bolt', accent: '#ff4655', cls: s.acsDelta >= 0 ? 'positive' : 'negative', est: false,
     },
     {

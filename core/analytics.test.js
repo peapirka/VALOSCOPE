@@ -36,7 +36,8 @@ test('computes weighted KD, KDA and win rate', () => {
   assert.equal(s.kd, 45 / 30);
   assert.ok(Math.abs(s.kda - 65 / 30) < 1e-10);
   assert.ok(Math.abs(s.winRate - 200 / 3) < 1e-10);
-  assert.ok(Math.abs(s.acs - (250 * 21 + 210 * 22 + 180 * 19) / 62) < 1e-10);
+  // ACS 按用户规格：各场算术平均（多图系列赛口径），不是回合加权。
+  assert.ok(Math.abs(s.acs - (250 + 210 + 180) / 3) < 1e-10);
 });
 
 test('map breakdown includes KD and KDA', () => {
@@ -375,14 +376,15 @@ test('career season summary only counts competitive matches and exposes sample c
   assert.equal(competitive.samples.acs, 2);
 });
 
-test('ADR and ACS aggregate by rounds, not by simple per-match average', () => {
+test('ADR aggregates by rounds but ACS by simple per-match average', () => {
   const rows = A.normalizeMatches([
     { battle_id: 'w1', game_enum: 'competitive', time: '2026-11-01 20:00', kda: '20/10/5', score_avg: 300, adr: 200, round_won: 13, round_fail: 7 },
     { battle_id: 'w2', game_enum: 'competitive', time: '2026-11-02 20:00', kda: '10/15/5', score_avg: 150, adr: 100, round_won: 4, round_fail: 12 },
   ]);
   const s = A.summarize(rows);
+  // ADR 仍按回合加权（总伤害÷总回合）；ACS 按用户规格改为各场算术平均。
   assert.equal(s.adr, (200 * 20 + 100 * 16) / 36);
-  assert.equal(s.acs, (300 * 20 + 150 * 16) / 36);
+  assert.equal(s.acs, (300 + 150) / 2);
 });
 
 test('map breakdown includes first-kill and plant stats without inventing values', () => {

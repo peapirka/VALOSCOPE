@@ -6,6 +6,7 @@ const { normalizeMatch, normalizeMatches, mergeMatches, mergeSyncedMatches, norm
 const { createDemoData } = require('./core/demo');
 const mval = require('./core/mval');
 const wegame = require('./core/wegame');
+const ACS = require('./core/acs');
 const { ensureCardImage } = require('./core/playercard');
 const { checkForUpdate, isOfficialAssetUrl, RELEASES_URL } = require('./core/updater');
 const APP_VERSION = require('./package.json').version;
@@ -304,6 +305,40 @@ async function runSmokeTest() {
       const merged = mergeMatches([old], [fresh]);
       return merged[0].kills === 22 && merged[0].killEvents.length === 1 && merged[0].roundLog.length === 1;
     })();
+    // 回归：ACS 新口径——官方原值优先、逐回合 legacy 复现（击杀分档/多杀/助攻）、
+    // 多场算术平均、数据不可靠留空。任一环回退都会让 ACS 数字错误。
+    checks.acsNewPolicy = (() => {
+      const me = 'SMOKE-ME';
+      const base = { subject: me, roundsWon: 10, roundsLost: 8, kills: 3, deaths: 2, assists: 2 };
+      const official = ACS.resolveAcs({ ...base, raw: { raw: { acs: 321 }, detail: { players: [] } } });
+      const officialOk = official.source === 'official' && official.acs === 321 && official.official === true;
+      const replay = ACS.resolveAcs({
+        ...base, roundsWon: 2, roundsLost: 0,
+        roundLog: [
+          { round_num: 0, damage: 500, kills: 2, assists: 1 },
+          { round_num: 1, damage: 300, kills: 0, assists: 0 },
+        ],
+        killEvents: [
+          { roundNum: 0, killer: me, victim: 'a', team: 'Red', gametime: 100 },
+          { roundNum: 0, killer: me, victim: 'b', team: 'Red', gametime: 200 },
+        ],
+        scoreboard: [{ subject: me, isSelf: 1, team: 'Blue' }],
+        raw: { raw: {}, detail: { players: [] } },
+      });
+      const replayOk = replay.source === 'legacy-rounds' && replay.acs === 578 && replay.official === false;
+      const avgOk = ACS.averageAcs([{ acs: 300 }, { acs: 150 }]) === 225;
+      const emptyOk = ACS.legacyAcsFromTotals({ ...base, raw: { raw: {}, detail: { players: [] } } }) === null;
+      return officialOk && replayOk && avgOk && emptyOk;
+    })();
+    // ACS 来源角标必须在总览渲染：官方原值 / 估算复现，且标题写明"不保证和官方完全一致"。
+    checks.acsSourceTagInUi = await mainWindow.webContents.executeJavaScript(`(() => {
+      const tag = document.querySelector('#metricGrid .acs-source-tag');
+      if (!tag) return false;
+      const text = tag.textContent.trim();
+      const title = tag.getAttribute('title') || '';
+      return (text === '官方原值' || text === '估算复现')
+        && (text === '官方原值' || title.includes('不保证和官方完全一致'));
+    })()`);
     // 回归：总览 dual 卡片主值字号必须大于副值，否则「304 评分 | 292 ACS」主次颠倒。
     checks.metricFontHierarchy = await mainWindow.webContents.executeJavaScript(`(() => {
       const dual = document.querySelector('#metricGrid .metric-value.dual');
@@ -1344,7 +1379,7 @@ async function runSmokeTest() {
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
       && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
-      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.wegameQqSessionRenewable === true && checks.mergeKeepsHeatEvents === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
+      && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.wegameQqSessionRenewable === true && checks.mergeKeepsHeatEvents === true && checks.acsNewPolicy === true && checks.acsSourceTagInUi === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
       && checks.careerTrendSwitch === 6 && checks.careerTrendToggle === true && checks.careerAxisShortLabels === true && checks.careerRankHistory > 0
@@ -1871,7 +1906,7 @@ function registerIpc() {
       // 按本人 weaponId 聚合每场武器击杀，报告与记分板的武器区才不会空。
       const eventRounds = new Set(killEvents.map((event) => event.roundNum).filter((n) => Number.isFinite(Number(n)))).size;
       const eventWeapons = weaponsFromEvents(killEvents, result.subject, WEAPON_NAMES, eventRounds || null);
-      return {
+      const enriched = {
         ...match,
         source: 'WeGame',
         // 逐回合攻守真值：roundLog 用 WeGame 的 roundNum/isAttack/isRoundWon。
@@ -1883,6 +1918,14 @@ function registerIpc() {
         // 热力图按 subject 区分「我击杀 / 我被击杀」，不靠昵称猜测。
         subject: result.subject || null,
       };
+      // ACS：官方原值优先；否则逐回合 legacy 复现（击杀分档+多杀+助攻）；再退化为 totals 近似。
+      // 逐回合数据与 scoreboard 就位后再算，才能拿到存活敌人数与逐回合助攻。
+      const resolvedAcs = ACS.resolveAcs(enriched);
+      enriched.acs = resolvedAcs.acs !== null ? resolvedAcs.acs : match.acs;
+      enriched.acsSource = resolvedAcs.source;
+      enriched.acsOfficial = resolvedAcs.official;
+      enriched.acsEstimated = !resolvedAcs.official;
+      return enriched;
     }).sort((a, b) => (Date.parse(b.startedAt) || 0) - (Date.parse(a.startedAt) || 0));
     // 重复同步是「增量补齐」而不是「近 60 天覆盖全部」：
     // 同一个 subject 的老对局保留，命中同 id 的用本次真值覆盖；换号时旧 subject 不并入。
