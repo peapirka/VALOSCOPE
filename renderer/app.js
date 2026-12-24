@@ -797,6 +797,12 @@ function renderMaps() {
   $('#mapAnalysis').innerHTML = maps.length ? maps.map((m) => {
     const src = mapAsset(m.name, m.latest?.mapId);
     const fkWin = m.firstKillWinRate === null ? '—' : `${m.firstKillWinRate.toFixed(0)}%`;
+    const fkBasis = m.firstKillWinBasis === 'round'
+      ? `本人首杀回合的胜率：${m.firstKillRoundWins} / ${m.firstKillRoundCount} 个首杀回合获胜`
+      : m.firstKillWinBasis === 'match'
+        ? '无逐回合首杀数据，回退为「有首杀的场次胜率」'
+        : '暂无首杀胜率真值';
+    const fkWinCell = `<div title="${esc(fkBasis)}"><span>首杀${m.firstKillWinBasis === 'match' ? '场次' : '回合'}胜率</span><strong>${fkWin}</strong></div>`;
     const sides = m.sides || {};
     // 进度条长度只表示胜率本身；回合数作为样本说明写在右侧，避免「回合多=条更长」的误读。
     const sideRow = (label, kind, rate, rounds) => {
@@ -808,7 +814,7 @@ function renderMaps() {
       ? `<div class="map-side-bar">${sideRow('进攻', 'atk', sides.attackWinRate, sides.attackRounds || 0)}${sideRow('防守', 'def', sides.defenseWinRate, sides.defenseRounds || 0)}</div>`
       : '<div class="map-analysis-note">攻守胜率：连接账号补全「选手」回合数据后显示。</div>';
     const heatCount = heatmapPointsFor(m.name, m.latest?.mapId, 'kill').length;
-    return `<article class="map-analysis-card" data-map="${esc(m.name)}"><div class="map-analysis-cover">${src ? `<img src="${src}" alt="${esc(m.name)}"/>` : ''}<div class="map-analysis-title"><h3>${esc(m.name)}</h3><span>${m.count} 场 · ${m.wins} 胜 ${m.losses} 负</span></div></div><div class="map-analysis-body"><div class="map-analysis-main"><div><strong>${m.winRate.toFixed(0)}<small style="font-size:12px;color:var(--muted)">%</small></strong><span> 胜率</span></div><span>ACS ${fmt(m.acs, 0)}</span></div>${sideHtml}<div class="map-analysis-stats"><div><span>KD</span><strong>${m.kd.toFixed(2)}</strong></div><div><span>KDA</span><strong>${m.kda.toFixed(2)}</strong></div><div><span>ADR</span><strong>${fmt(m.adr, 0)}</strong></div><div><span>爆头率</span><strong>${fmt(m.hs, 1)}${m.hs === null ? '' : '%'}</strong></div><div><span>首杀/场</span><strong>${m.avgFirstKills === null ? '—' : m.avgFirstKills.toFixed(1)}</strong></div><div><span>首杀胜率</span><strong>${fkWin}</strong></div><div><span>下包/场</span><strong>${m.avgPlants === null ? '—' : m.avgPlants.toFixed(1)}</strong></div><div><span>拆包/场</span><strong>${m.avgDefuses === null ? '—' : m.avgDefuses.toFixed(1)}</strong></div><div><span>总回合</span><strong>${m.totalRounds === null ? '—' : m.totalRounds}</strong></div></div><div class="map-card-cta"><span>${heatCount ? `${heatCount} 个击杀热点` : '暂无热力点'}</span><b>查看热力图与详细数据 →</b></div></div></article>`;
+    return `<article class="map-analysis-card" data-map="${esc(m.name)}"><div class="map-analysis-cover">${src ? `<img src="${src}" alt="${esc(m.name)}"/>` : ''}<div class="map-analysis-title"><h3>${esc(m.name)}</h3><span>${m.count} 场 · ${m.wins} 胜 ${m.losses} 负</span></div></div><div class="map-analysis-body"><div class="map-analysis-main"><div><strong>${m.winRate.toFixed(0)}<small style="font-size:12px;color:var(--muted)">%</small></strong><span> 胜率</span></div><span>ACS ${fmt(m.acs, 0)}</span></div>${sideHtml}<div class="map-analysis-stats"><div><span>KD</span><strong>${m.kd.toFixed(2)}</strong></div><div><span>KDA</span><strong>${m.kda.toFixed(2)}</strong></div><div><span>ADR</span><strong>${fmt(m.adr, 0)}</strong></div><div><span>爆头率</span><strong>${fmt(m.hs, 1)}${m.hs === null ? '' : '%'}</strong></div><div><span>首杀/场</span><strong>${m.avgFirstKills === null ? '—' : m.avgFirstKills.toFixed(1)}</strong></div>${fkWinCell}<div><span>下包/场</span><strong>${m.avgPlants === null ? '—' : m.avgPlants.toFixed(1)}</strong></div><div><span>拆包/场</span><strong>${m.avgDefuses === null ? '—' : m.avgDefuses.toFixed(1)}</strong></div><div><span>总回合</span><strong>${m.totalRounds === null ? '—' : m.totalRounds}</strong></div></div><div class="map-card-cta"><span>${heatCount ? `${heatCount} 个击杀热点` : '暂无热力点'}</span><b>查看热力图与详细数据 →</b></div></div></article>`;
   }).join('') : '<div class="panel" style="padding:40px;color:var(--muted);grid-column:1/-1;text-align:center">当前筛选范围还没有地图数据。</div>';
 }
 

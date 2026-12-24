@@ -102,9 +102,14 @@ echo "NEW_COMMIT=${NEWCOMMIT}"
 curl -sS -X PATCH "${H[@]}" -H 'Content-Type: application/json' \
   -d "{\"sha\":\"${NEWCOMMIT}\",\"force\":true}" "${API}/git/refs/heads/main" | python -c "import json,sys;d=json.load(sys.stdin);print('REF_UPDATED='+str(d.get('object',{}).get('sha','?')=='$NEWCOMMIT'))"
 
-# tag 也更新到同一 commit
-curl -sS -X PATCH "${H[@]}" -H 'Content-Type: application/json' \
-  -d "{\"sha\":\"${NEWCOMMIT}\",\"force\":true}" "${API}/git/refs/tags/v1.31.0" > /dev/null 2>&1 || \
-curl -sS -X POST "${H[@]}" -H 'Content-Type: application/json' \
-  -d "{\"ref\":\"refs/tags/v1.31.0\",\"sha\":\"${NEWCOMMIT}\"}" "${API}/git/refs" > /dev/null 2>&1
+# tag 也更新到同一 commit（tag 名取第一参数，默认 package.json 版本）
+TAG="${1:-v$(node -p "require('./package.json').version")}"
+if curl -sS -o /dev/null -w '%{http_code}' "${H[@]}" "${API}/git/refs/tags/${TAG}" | grep -q '^200'; then
+  curl -sS -X PATCH "${H[@]}" -H 'Content-Type: application/json' \
+    -d "{\"sha\":\"${NEWCOMMIT}\",\"force\":true}" "${API}/git/refs/tags/${TAG}" > /dev/null 2>&1
+else
+  curl -sS -X POST "${H[@]}" -H 'Content-Type: application/json' \
+    -d "{\"ref\":\"refs/tags/${TAG}\",\"sha\":\"${NEWCOMMIT}\"}" "${API}/git/refs" > /dev/null 2>&1
+fi
+echo "TAG_UPDATED=${TAG}"
 echo "DONE"

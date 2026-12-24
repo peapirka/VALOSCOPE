@@ -964,6 +964,19 @@ function breakdown(matches, key) {
     const meanOf = (arr, field) => arr.length ? arr.reduce((sum, m) => sum + m[field], 0) / arr.length : null;
     const fkWinRows = fkRows.filter((m) => m.firstKills > 0);
     const rounds = rows.reduce((sum, m) => sum + (num(m.roundsWon) + num(m.roundsLost)), 0);
+    // 首杀胜率 = "本人首杀的那些回合"里赢下的比例（逐回合真值），不是"有首杀的场次里赢了几场"。
+    // roundLog[].firstKill===1 表示本人该回合拿到首杀，is_win 是该回合胜负。
+    // 无逐回合首杀数据时才回退到按场口径，并用 basis 标记，避免两种口径混为一谈。
+    let fkRoundWins = 0, fkRoundCount = 0;
+    for (const match of rows) {
+      for (const round of match?.roundLog || []) {
+        if (num(round?.firstKill, NaN) !== 1) continue;
+        fkRoundCount += 1;
+        if (num(round.is_win, 0) === 1) fkRoundWins += 1;
+      }
+    }
+    const roundFkWinRate = fkRoundCount ? fkRoundWins / fkRoundCount * 100 : null;
+    const matchFkWinRate = fkWinRows.length ? fkWinRows.filter((m) => m.outcome === 'win').length / fkWinRows.length * 100 : null;
     return {
       name, count: rows.length, wins: summary.wins, losses: summary.losses,
       winRate: summary.winRate, kd: summary.kd, kda: summary.kda,
@@ -972,7 +985,11 @@ function breakdown(matches, key) {
       avgKills: summary.avgKills, avgDeaths: summary.avgDeaths, avgAssists: summary.avgAssists,
       avgFirstKills: meanOf(fkRows, 'firstKills'), firstKillSamples: fkRows.length,
       firstKillRate: rounds ? fkRows.reduce((sum, m) => sum + m.firstKills, 0) / rounds * 100 : null,
-      firstKillWinRate: fkWinRows.length ? fkWinRows.filter((m) => m.outcome === 'win').length / fkWinRows.length * 100 : null,
+      // 首杀胜率：本人首杀回合的胜率（round 口径）；无逐回合真值时回退按场，并标记 basis。
+      firstKillWinRate: roundFkWinRate ?? matchFkWinRate,
+      firstKillWinBasis: roundFkWinRate !== null ? 'round' : matchFkWinRate !== null ? 'match' : null,
+      firstKillMatchWinRate: matchFkWinRate,
+      firstKillRoundWins: fkRoundWins, firstKillRoundCount: fkRoundCount,
       avgPlants: meanOf(plantRows, 'plants'), avgDefuses: meanOf(defuseRows, 'defuses'),
       totalRounds: rounds || null,
       sides: sideWinRates(rows),

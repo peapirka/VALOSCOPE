@@ -43,6 +43,9 @@ function officialAcs(match) {
   const raw = match.raw || {};
   for (const holder of [raw.raw, raw.detail, raw.playerGameView]) {
     if (!holder || typeof holder !== 'object') continue;
+    // 带 acsEstimated 的是本软件自己派生的归一化对象（二次归一化时可能落到 raw.raw 位置），
+    // 绝不能把这些估算值当成接口官方原值。
+    if (holder.acsEstimated) continue;
     for (const key of ['acs', 'combatScore', 'combat_score', 'averageCombatScore', 'acsOfficial']) {
       const value = finiteNumber(holder[key]);
       if (value !== null && value > 0 && value < 1000) return Math.round(value);

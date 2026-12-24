@@ -151,3 +151,11 @@ test('不含下包/拆包/技能价值：这些字段不参与战斗分', () => 
   assert.equal(a.acs, 100);
   assert.equal(m.plants, 5);
 });
+
+test('officialAcs never mistakes a derived acsEstimated object for an official value', () => {
+  const derived = { acs: 203.6, acsEstimated: true, raw: {} };
+  const match = makeMatch({ raw: { raw: derived } });
+  assert.equal(ACS.officialAcs(match), null);
+  const official = makeMatch({ raw: { raw: { acs: 203.6 } } });
+  assert.equal(ACS.officialAcs(official), 204);
+});

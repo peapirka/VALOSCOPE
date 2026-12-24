@@ -395,9 +395,43 @@ test('map breakdown includes first-kill and plant stats without inventing values
   const [map] = A.breakdown(rows, 'map');
   assert.equal(map.avgFirstKills, 2);
   assert.equal(map.firstKillSamples, 2);
+  // 无逐回合首杀数据时回退到按场口径，并标记 basis，避免和逐回合口径混淆。
   assert.equal(map.firstKillWinRate, 100);
+  assert.equal(map.firstKillWinBasis, 'match');
+  assert.equal(map.firstKillRoundCount, 0);
   assert.equal(map.avgPlants, null, 'missing plant data must stay null');
   assert.equal(map.totalRounds, 36);
+});
+
+test('map breakdown firstKillWinRate counts rounds where I got first kill, not matches', () => {
+  // 甲：本人首杀 3 回合（赢1负2），场次赢 → 按场口径 100%，按回合口径 33.3%。
+  // 乙：本人首杀 1 回合（负），场次负。合并后逐回合 1/4=25%，按场 1/2=50%。
+  const rows = A.normalizeMatches([
+    {
+      battle_id: 'fk1', game_enum: 'competitive', time: '2026-11-01 20:00', used_map: 'Ascent',
+      kda: '20/10/5', score_avg: 300, round_won: 13, round_fail: 7, firstKills: 3, result_title: '获胜',
+      roundLog: [
+        { round_num: 0, is_attack: 1, is_win: 1, kills: 1, deaths: 0, damage: 300, firstKill: 1 },
+        { round_num: 1, is_attack: 1, is_win: 0, kills: 1, deaths: 1, damage: 200, firstKill: 1 },
+        { round_num: 2, is_attack: 0, is_win: 0, kills: 0, deaths: 1, damage: 100, firstKill: 1 },
+        { round_num: 3, is_attack: 0, is_win: 1, kills: 2, deaths: 0, damage: 400, firstKill: 0 },
+      ],
+    },
+    {
+      battle_id: 'fk2', game_enum: 'competitive', time: '2026-11-02 20:00', used_map: 'Ascent',
+      kda: '10/15/5', score_avg: 150, round_won: 8, round_fail: 13, firstKills: 1, result_title: '失败',
+      roundLog: [
+        { round_num: 0, is_attack: 1, is_win: 0, kills: 1, deaths: 1, damage: 150, firstKill: 1 },
+        { round_num: 1, is_attack: 0, is_win: 1, kills: 1, deaths: 0, damage: 180, firstKill: 0 },
+      ],
+    },
+  ]);
+  const [map] = A.breakdown(rows, 'map');
+  assert.equal(map.firstKillWinBasis, 'round', '有逐回合首杀数据时必须用回合口径');
+  assert.equal(map.firstKillRoundCount, 4, '本人首杀回合数');
+  assert.equal(map.firstKillRoundWins, 1, '本人首杀回合获胜数');
+  assert.ok(Math.abs(map.firstKillWinRate - 25) < 0.01, '首杀胜率=1/4=25%，不是按场的 50%');
+  assert.ok(Math.abs(map.firstKillMatchWinRate - 50) < 0.01, '按场口径仅作备查');
 });
 
 test('sideWinRates computes attack/defense win rate from real round logs only', () => {

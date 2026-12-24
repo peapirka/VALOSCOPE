@@ -6,7 +6,7 @@ const {
   buildAssetNames, battleToRawMatch, scoreboardFromDetail, getBattleList, eventCoords,
   calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
   createQrQq, pollQrQq, exchangeTicketQq, absorbTiming, pickTimingValue,
-  renewByQqSession, qqLoginInfo,
+  renewByQqSession, qqLoginInfo, refreshTicket, refreshTicketOnce, expiresAtOf, syncBattles,
 } = require('./wegame');
 
 test('cookie jar absorbs set-cookie and builds the request header', () => {
@@ -662,6 +662,129 @@ test('renewByQqSession rejects when QQ session was invalidated', async () => {
       () => renewByQqSession({ tgp_ticket: 't' }),
       (err) => err instanceof WegameError && err.detail?.reason === 'no_qq_session',
     );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('ct refresh updates savedAt so a long-lived ticket never expires 7 days after first scan', async () => {
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('refresh_client_ticket')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { result: 0, ct: 'new-ct', wt: 'fresh-ticket', refresh_wt_span: 1800, expires: 604800 },
+      }), { status: 200, headers: { 'set-cookie': 'tgp_ticket=fresh-ticket' } });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    const old = {
+      tgp_ticket: 'old-ticket', tgp_id: '12345', ct: 'old-ct',
+      savedAt: 1, authRefreshedAt: 1, expires: 604800,
+    };
+    const next = await refreshTicket(old, 'long-lived');
+    assert.equal(next.tgp_ticket, 'fresh-ticket');
+    assert.equal(next.ct, 'new-ct');
+    assert.ok(next.savedAt > 1, 'ct 续期必须同步刷新 savedAt');
+    assert.ok(next.authRefreshedAt > 1);
+    assert.equal(credentialStatus(next).expired, false);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('expiresAtOf prefers the latest authRefreshedAt over a stale savedAt', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const stamp = expiresAtOf({ expires: 604800, savedAt: 1, authRefreshedAt: now });
+  assert.equal(stamp, now * 1000 + 604800 * 1000);
+  assert.equal(expiresAtOf({ expires: 604800, savedAt: 1 }), 1 + 604800 * 1000);
+  assert.equal(expiresAtOf({ expires: 604800 }), null);
+});
+
+test('refreshTicketOnce collapses concurrent refreshes into one network call', async () => {
+  const originalFetch = global.fetch;
+  let calls = 0;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/helper/valorant/')) return new Response('<html>home</html>', { status: 200 });
+    if (u.includes('login_by_qq')) {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { user_id: 12345, wt: 'fresh-ticket', result: 0, refresh_wt_span: 1800 },
+      }), { status: 200, headers: { 'set-cookie': 'tgp_id=12345' } });
+    }
+    throw new Error('unexpected fetch: ' + u);
+  };
+  try {
+    const cred = { tgp_ticket: 'old', qqSession: { uin: '12345', sig: '@p' } };
+    const [a, b] = await Promise.all([
+      refreshTicketOnce(cred, 'dedup-key'),
+      refreshTicketOnce(cred, 'dedup-key'),
+    ]);
+    assert.equal(calls, 1);
+    assert.equal(a.tgp_ticket, 'fresh-ticket');
+    assert.equal(b.tgp_ticket, 'fresh-ticket');
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('syncBattles fetches round details with bounded concurrency but preserves round order', async () => {
+  const originalFetch = global.fetch;
+  let active = 0;
+  let peak = 0;
+  global.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const body = options.body ? JSON.parse(options.body) : {};
+    active += 1;
+    peak = Math.max(peak, active);
+    const done = () => { active -= 1; };
+    try {
+      if (u.includes('/gameInfo') || u.includes('qpic.cn')) {
+        return new Response(JSON.stringify({}), { status: 200 });
+      }
+      if (u.includes('GetBattleList')) {
+        return new Response(JSON.stringify({ result: { error_code: 0 }, data: { battles: [
+          { apEventId: 'b1', isCompleted: 1, dtEventTime: '2026-12-01 10:00:00', queueId: 'competitive', subject: 'me', roundsPlayed: 3 },
+        ] } }), { status: 200 });
+      }
+      if (u.includes('GetBattleDetail')) {
+        return new Response(JSON.stringify({ result: { error_code: 0 }, data: { battle_detail: { players: [] } } }), { status: 200 });
+      }
+      if (u.includes('GetRoundList')) {
+        return new Response(JSON.stringify({ result: { error_code: 0 }, data: { rounds: [
+          { roundNum: 0, isAttack: 1, isRoundWon: 1 },
+          { roundNum: 1, isAttack: 1, isRoundWon: 0 },
+          { roundNum: 2, isAttack: 0, isRoundWon: 1 },
+        ] } }), { status: 200 });
+      }
+      if (u.includes('GetRoundDetail')) {
+        // 故意让后面的回合先返回，验证结果仍按回合序回填。
+        const delay = [40, 20, 5][body.roundNum] || 0;
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        return new Response(JSON.stringify({ result: { error_code: 0 }, data: {
+          events: [{ killer: 'me', victim: 'e' + body.roundNum, teamId: 'Red', gametime: 10 }],
+          players: [{ subject: 'me', kill: 1, assist: body.roundNum + 1, score: 400 }],
+        } }), { status: 200 });
+      }
+      throw new Error('unexpected fetch: ' + u);
+    } finally {
+      done();
+    }
+  };
+  try {
+    const result = await syncBattles({ tgp_ticket: 't', tgp_id: '1' }, { subject: 'me', roundDetailLimit: 1 });
+    assert.equal(result.matches.length, 1);
+    const detail = result.details[0];
+    assert.equal(detail.ok, true);
+    assert.deepEqual(detail.events.map((e) => e.roundNum), [0, 1, 2]);
+    assert.deepEqual(detail.roundLog.map((r) => r.assists), [1, 2, 3]);
+    assert.ok(peak <= 3, '并发不得超过 3，实际峰值 ' + peak);
+    assert.ok(peak > 1, '逐回合请求应并发执行，实际峰值 ' + peak);
   } finally {
     global.fetch = originalFetch;
   }

@@ -29,9 +29,21 @@ async function downloadReleaseAsset(url, fileName, onProgress) {
   const total = Number(response.headers?.get?.('content-length')) || 0;
   const reader = response.body?.getReader?.();
   if (!reader) throw new Error('当前环境不支持流式下载，请前往 Releases 手动下载。');
-  const stream = fs.createWriteStream(target);
   let received = 0;
   await new Promise((resolve, reject) => {
+    const stream = fs.createWriteStream(target);
+    let settled = false;
+    // 写盘失败（磁盘满/权限/被占用）必须走正常错误路径并删掉半成品，
+    // 否则 WriteStream 的 error 事件无人监听会直接把主进程带崩、更新界面卡死。
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      stream.destroy();
+      reader.cancel?.().catch(() => {});
+      try { fs.unlinkSync(target); } catch { /* 文件可能还没创建 */ }
+      reject(error);
+    };
+    stream.on('error', fail);
     const pump = async () => {
       try {
         for (;;) {
@@ -41,11 +53,13 @@ async function downloadReleaseAsset(url, fileName, onProgress) {
           received += value.length;
           onProgress?.({ received, total, percent: total ? Math.round(received * 100 / total) : null });
         }
-        stream.end(resolve);
+        stream.end(() => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        });
       } catch (error) {
-        stream.destroy();
-        try { fs.unlinkSync(target); } catch { /* 文件可能还没创建 */ }
-        reject(error);
+        fail(error);
       }
     };
     pump();
@@ -263,6 +277,16 @@ async function runSmokeTest() {
     checks.mapAnalysisCards = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('.map-analysis-card').length`);
     checks.mapAnalysisImages = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#mapAnalysis .map-analysis-cover img').length`);
     checks.mapSideBars = await mainWindow.webContents.executeJavaScript(`document.querySelectorAll('#mapAnalysis .map-side-bar').length`);
+    // 地图卡片「首杀胜率」必须是本人首杀回合的胜率（逐回合口径），不是"有首杀的场次胜率"。
+    checks.mapFirstKillWinBasis = await mainWindow.webContents.executeJavaScript(`(() => {
+      const cells = [...document.querySelectorAll('#mapAnalysis .map-analysis-stats > div')];
+      const cell = cells.find((c) => { const t = c.querySelector('span')?.textContent || ''; return t.includes('首杀') && t.includes('胜率'); });
+      if (!cell) return { found: false };
+      const label = cell.querySelector('span')?.textContent || '';
+      const title = cell.getAttribute('title') || '';
+      // 标签必须是「首杀回合胜率」/「首杀场次胜率」，不能再写成倒装的「首杀胜率回合」。
+      return { found: true, roundBasis: label.includes('回合') && title.includes('首杀回合'), correctLabel: label === '首杀回合胜率' || label === '首杀场次胜率', value: cell.querySelector('strong')?.textContent || '' };
+    })()`);
     // 攻守条长度必须表示胜率本身，回合数只作为样本说明；旧的 flex 按回合数分配长度会误读。
     checks.mapSideRateBars = await mainWindow.webContents.executeJavaScript(`(() => {
       const bars = [...document.querySelectorAll('#mapAnalysis .map-side-bar')];
@@ -1421,7 +1445,7 @@ async function runSmokeTest() {
       && checks.seasonOptions >= 2 && checks.seasonFilterShortLabels === true && checks.trendSwitch === true
       && checks.lightControls?.ok === true && checks.fontScalesOk === true && checks.fontSettingsClipped === 0 && checks.settingsLivePreview?.ok === true && checks.accountModal?.open === true && checks.accountModal?.rows > 0 && checks.accountModal?.closed === true && checks.accountModal?.deleteButtons > 0 && checks.accountModal?.deleteModal === true && checks.accountModal?.deleteAnimated === 'backdropIn' && checks.accountModal?.hasCheckbox === true
       && checks.accountDeleteFlow?.found === true && checks.accountDeleteFlow?.idLiteralBug === false && checks.accountDeleteFlow?.goneFromDom === true && checks.accountDeleteFlow?.goneFromApi === true && checks.accountDeleteFlow?.errToast === false
-      && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.agentRows > 0
+      && checks.mapAnalysisCards > 0 && checks.mapAnalysisImages > 0 && checks.mapSideBars > 0 && checks.mapSideRateBars === true && checks.mapFirstKillWinBasis?.found === true && checks.mapFirstKillWinBasis?.roundBasis === true && checks.mapFirstKillWinBasis?.correctLabel === true && checks.agentRows > 0
       && checks.syncHelpersAvailable === true && checks.wegameCtAbsorbed === true && checks.wegameQqSessionRenewable === true && checks.mergeKeepsHeatEvents === true && checks.acsNewPolicy === true && checks.acsSourceTagInUi === true && checks.metricFontHierarchy === true && checks.migrationKeepsLocalTruth === true && checks.noMvalLogin === true && checks.heatmapBlocks > 0 && checks.heatmapPainted === true && checks.heatmapHasMinimap === true && checks.heatmapToggle?.ok === true
       && checks.lightThemeFix?.ok === true
       && checks.roundTimeline > 0 && checks.careerSeasons > 0 && checks.careerTrendCards >= 3 && checks.dualTrendCards === true && checks.careerTrendSvg > 0 && checks.careerTrendPoints >= 3
@@ -1586,7 +1610,7 @@ async function refreshWegameCredential(reason = 'manual') {
   }
   wegameRefreshBusy = true;
   try {
-    const next = await wegame.refreshTicket(credential, store.accountId);
+    const next = await wegame.refreshTicketOnce(credential, store.accountId);
     store.setWegameCredential(next);
     writeAuthLog(`refresh ok (${reason}) wt_span=${next.refresh_wt_span || '?'} next=${next.nextRefreshAt || '?'}`);
     // 只更新连接态，不推 app:dataChanged，免得打断用户正在填的表单。

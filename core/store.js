@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { expiresAtOf } = require('./wegame');
+const { credentialStatus } = require('./wegame');
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -125,17 +125,9 @@ class AppStore {
   }
 
   getWegameCredentialStatus() {
-    const credential = this.getWegameCredential();
-    if (!credential?.tgp_ticket) return { linked: false, expired: false, expiresAt: null };
-    // expires 是相对秒数（如 604800=7天），交给 wegame.expiresAtOf 统一换算，
-    // 避免把有效期长度误当绝对时间戳而永远判定过期。
-    const expiresAt = expiresAtOf(credential)
-      ?? (Number(credential.savedAt) || 0) + (Number(credential.refresh_wt_span) || 1800) * 1000;
-    return {
-      linked: true,
-      expired: Boolean(credential.needsRelogin) || (expiresAt > 0 && Date.now() >= expiresAt),
-      expiresAt: expiresAt > 0 ? expiresAt : null,
-    };
+    // 与后台续期共用同一套判定，避免 store 与 main 进程两处口径漂移
+    // （旧版 store 缺 authRefreshedAt 兜底，且无 savedAt 时会算出 1970 年假过期）。
+    return credentialStatus(this.getWegameCredential());
   }
 
   saveState(patch) {

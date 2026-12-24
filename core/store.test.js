@@ -112,3 +112,22 @@ test('deleting a non-existent account is rejected', () => {
   assert.throws(() => store.deleteAccount('missing-id', false), /账号不存在/);
   assert.equal(store.listAccounts().length, 1);
 });
+
+test('WeGame credential status matches the shared wegame.credentialStatus rule', () => {
+  const { credentialStatus } = require('./wegame');
+  const dir = tempDir();
+  const store = new AppStore(dir, fakeSafeStorage);
+  assert.deepEqual(store.getWegameCredentialStatus(), credentialStatus(null));
+
+  const now = Math.floor(Date.now() / 1000);
+  store.setWegameCredential({
+    tgp_ticket: 't', ct: 'c', expires: 604800,
+    savedAt: 1, authRefreshedAt: now, needsRelogin: false,
+  });
+  assert.deepEqual(store.getWegameCredentialStatus(), credentialStatus(store.getWegameCredential()));
+  assert.equal(store.getWegameCredentialStatus().expired, false);
+  assert.equal(store.getWegameCredentialStatus().expiresAt, now * 1000 + 604800 * 1000);
+
+  store.setWegameCredential({ tgp_ticket: 't', needsRelogin: true });
+  assert.equal(store.getWegameCredentialStatus().expired, true);
+});

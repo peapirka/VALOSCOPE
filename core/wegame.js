@@ -634,9 +634,24 @@ async function refreshTicket(credential, accountKey = '') {
   }
   const now = nowSeconds();
   next.authRefreshedAt = now;
+  next.savedAt = now * 1000;
   next.needsRelogin = false;
   next.nextRefreshAt = nextRefreshAt(now, next.refresh_wt_span, accountKey);
   return next;
+}
+
+// 续期单飞：后台定时器、手动续期、并行同步里的 apiPost 可能同时要求换票。
+// 同一账号共享一个进行中的 Promise，避免重复 login_by_qq / refresh 把对方挤下线。
+const inflightRefreshes = new Map();
+function refreshTicketOnce(credential, accountKey = '') {
+  const key = String(accountKey || credential?.tgp_id || 'default');
+  const existing = inflightRefreshes.get(key);
+  if (existing) return existing;
+  const promise = refreshTicket(credential, accountKey).finally(() => {
+    if (inflightRefreshes.get(key) === promise) inflightRefreshes.delete(key);
+  });
+  inflightRefreshes.set(key, promise);
+  return promise;
 }
 
 function isRefreshDue(credential) {
@@ -675,7 +690,7 @@ async function apiPost(credential, endpoint, body = {}, { onCredentialUpdate, ac
   };
   const runRefresh = async (cred) => {
     try {
-      const fresh = await refreshTicket(cred, accountKey);
+      const fresh = await refreshTicketOnce(cred, accountKey);
       onCredentialUpdate?.(fresh);
       return fresh;
     } catch (error) {
@@ -1190,6 +1205,21 @@ function battleToRawMatch(battle, assets = { maps: new Map(), agents: new Map() 
 // 抓一批对局；onProgress 回传进度。每场先用 GetBattleDetail 拿十人真值，
 // 再用 GetRoundList + GetRoundDetail 拿逐回合攻守与击杀坐标。
 // 单场 KAST 在 WeGame 接口里恒为 0 占位，保持留空不估算。
+// 限流并发执行：结果与原数组一一对应，避免 1440 次逐回合串行请求把同步拖成十几分钟。
+async function mapPool(items, limit, worker) {
+  const out = new Array(items.length);
+  let cursor = 0;
+  const size = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: size }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) break;
+      out[index] = await worker(items[index], index);
+    }
+  }));
+  return out;
+}
+
 async function syncBattles(credential, {
   subject, size = 11, days = 60, maxMatches = 120, roundListLimit = 60, roundDetailLimit = 10,
   localAssets, onProgress, onCredentialUpdate, accountKey = '',
@@ -1231,18 +1261,19 @@ async function syncBattles(credential, {
 
   // 一次请求一场的完整详情（十人真值），先全部拿到再重建 matches，
   // 这样失败的单场只留列表真值，不影响其他场。
-  const battleDetails = new Map();
-  for (let i = 0; i < battles.length; i += 1) {
-    const battle = battles[i];
+  let detailDone = 0;
+  const detailResults = await mapPool(battles, 3, async (battle) => {
+    let detail = null;
     try {
-      battleDetails.set(String(battle.apEventId), await getBattleDetail(
+      detail = await getBattleDetail(
         credential, { apEventId: battle.apEventId, subject: resolved.subject }, options,
-      ));
-    } catch {
-      battleDetails.set(String(battle.apEventId), null);
-    }
-    onProgress?.({ stage: 'detail', done: i + 1, total: battles.length, fetched: battles.length });
-  }
+      );
+    } catch { /* 单场失败只留列表真值 */ }
+    detailDone += 1;
+    onProgress?.({ stage: 'detail', done: detailDone, total: battles.length, fetched: battles.length });
+    return detail;
+  });
+  const battleDetails = new Map(battles.map((battle, index) => [String(battle.apEventId), detailResults[index]]));
   const matches = battles.map((b) => battleToRawMatch(b, assets, battleDetails.get(String(b.apEventId))));
   const details = [];
   let roundListDone = 0;
@@ -1272,14 +1303,19 @@ async function syncBattles(credential, {
         roundDetailDone += 1;
         const byRound = new Map(roundLog.map((row) => [row.round_num, row]));
         // 取整场全部回合：旧版只取最后 12 回合，导致逐回合复盘前半场全是「—」，
-        // 击杀热力点也只覆盖后半场。逐回合接口本身是逐回合请求，全取才能完整复盘。
-        for (const r of rounds) {
-          const roundNum = Number(r?.roundNum);
-          if (!Number.isFinite(roundNum) || roundNum < 0) continue;
-          const roundDetail = await getRoundDetail(
-            credential, { apEventId, roundNum, subject: resolved.subject }, options,
-          );
-          if (!roundDetail) continue;
+        // 击杀热力点也只覆盖后半场。逐回合接口本身是逐回合请求，全取才能完整复盘；
+        // 小并发拉取后按原回合序回填，事件顺序与串行时完全一致。
+        const validRounds = rounds.filter((r) => {
+          const n = Number(r?.roundNum);
+          return Number.isFinite(n) && n >= 0;
+        });
+        const roundDetails = await mapPool(validRounds, 3, (r) => getRoundDetail(
+          credential, { apEventId, roundNum: Number(r.roundNum), subject: resolved.subject }, options,
+        ).catch(() => null));
+        validRounds.forEach((r, index) => {
+          const roundNum = Number(r.roundNum);
+          const roundDetail = roundDetails[index];
+          if (!roundDetail) return;
           const roundEvents = roundDetail.events || [];
           const self = (roundDetail.players || []).find((p) => String(p.subject) === String(resolved.subject));
           const selfTeam = self?.teamId ? String(self.teamId) : '';
@@ -1314,7 +1350,7 @@ async function syncBattles(credential, {
               gametime: Number(ev.gametime) || 0,
             });
           }
-        }
+        });
       }
       details.push({ id: match.id, ok: true, rounds, roundLog, events });
     } catch (error) {
@@ -1345,8 +1381,11 @@ function expiresAtOf(credential) {
   if (value >= 1e12) return value;          // 绝对毫秒时间戳
   if (value >= 1e9) return value * 1000;    // 绝对秒时间戳
   // 相对秒数：以保存/刷新/服务器时间为基准累加。
-  const base = Number(credential.savedAt)
-    || (Number(credential.authRefreshedAt) ? Number(credential.authRefreshedAt) * 1000 : 0)
+  // 以最近一次成功换票的时间为基准：authRefreshedAt 每次 ct 续期都会更新，
+  // 而 savedAt 在旧版 ct 续期路径里不更新，若优先读 savedAt 会在首次扫码满 7 天后
+  // 把「刚刚续期成功」的票据误判成过期。
+  const base = (Number(credential.authRefreshedAt) ? Number(credential.authRefreshedAt) * 1000 : 0)
+    || Number(credential.savedAt)
     || (Number(credential.server_time) ? Number(credential.server_time) * 1000 : 0);
   if (!base) return null;
   return base + value * 1000;
@@ -1366,7 +1405,7 @@ function credentialStatus(credential) {
 }
 
 module.exports = {
-  WegameError, CookieJar, createQr, pollQr, exchangeTicket, refreshTicket,
+  WegameError, CookieJar, createQr, pollQr, exchangeTicket, refreshTicket, refreshTicketOnce,
   createQrQq, pollQrQq, exchangeTicketQq, calcPtqrtoken, parsePtuiCallback, extractQqIdentity,
   renewByQqSession, qqLoginInfo,
   isRefreshDue, refreshDelayMs, getRoleInfo, parseSeasonReport, loadSeasons, syncCareer,
