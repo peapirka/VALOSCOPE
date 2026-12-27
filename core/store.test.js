@@ -130,4 +130,45 @@ test('WeGame credential status matches the shared wegame.credentialStatus rule',
 
   store.setWegameCredential({ tgp_ticket: 't', needsRelogin: true });
   assert.equal(store.getWegameCredentialStatus().expired, true);
+  assert.equal(fs.readdirSync(store.accountDir()).filter((n) => n.endsWith('.tmp')).length, 0);
+});
+
+test('atomic writes use unique temp names and never delete the original file on failure', () => {
+  const { writeJsonAtomic } = require('./store');
+  const dir = tempDir();
+  const file = path.join(dir, 'data.json');
+  writeJsonAtomic(file, { v: 1 });
+
+  const origRename = fs.renameSync;
+  const temps = [];
+  fs.renameSync = (src, dest) => {
+    if (dest === file) temps.push(path.basename(src));
+    return origRename(src, dest);
+  };
+  try {
+    writeJsonAtomic(file, { v: 2 });
+    writeJsonAtomic(file, { v: 3 });
+  } finally {
+    fs.renameSync = origRename;
+  }
+  assert.equal(new Set(temps).size, 2, '连续写入不得复用同一个临时文件名');
+  assert.ok(temps.every((name) => name.endsWith('.tmp')));
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 3 });
+
+  // 目标被占用、连备份也无法挪走时，必须抛错而原存档完好无损。
+  fs.renameSync = (src, dest) => {
+    if (dest === file || dest === `${file}.bak`) {
+      const error = new Error('file locked');
+      error.code = 'EPERM';
+      throw error;
+    }
+    return origRename(src, dest);
+  };
+  try {
+    assert.throws(() => writeJsonAtomic(file, { v: 4 }), /file locked/);
+  } finally {
+    fs.renameSync = origRename;
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 3 }, '失败路径绝不能删除原存档');
+  assert.equal(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')).length, 0, '失败后应清理临时文件');
 });

@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { credentialStatus } = require('./wegame');
 
 function ensureDir(dir) {
@@ -14,22 +15,62 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJsonAtomic(file, value) {
-  ensureDir(path.dirname(file));
-  const temp = `${file}.tmp`;
-  // 落盘用紧凑 JSON：120 场对局带逐回合与击杀事件时，缩进 2 会让文件胖 42%
-  // （6.2MB → 3.6MB），每次保存多花约 8ms 在主进程上。读取路径不变，文件仍是标准 JSON。
-  fs.writeFileSync(temp, JSON.stringify(value), 'utf8');
+// 每次写盘用唯一临时名：同步保存、设置保存、凭据续期可能并发落盘，
+// 固定 `${file}.tmp` 会互相覆盖，甚至 A 把 B 写到一半的临时文件 rename 成正式存档。
+function uniqueTemp(file) {
+  return `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+}
+
+// 原子替换，且任何失败路径都绝不删除原文件。
+// 旧实现在 rename 遇 EPERM/EEXIST 时先 unlink 目标再 rename，磁盘满或文件被占用时会直接毁掉用户存档。
+function renameWithBackup(temp, file) {
+  const backup = `${file}.bak`;
   try {
     fs.renameSync(temp, file);
+    return;
   } catch (error) {
-    if (error.code === 'EPERM' || error.code === 'EEXIST') {
-      try { fs.unlinkSync(file); } catch { /* 文件本就不存在 */ }
-      fs.renameSync(temp, file);
-    } else {
+    if (error.code !== 'EPERM' && error.code !== 'EEXIST' && error.code !== 'EACCES') {
+      try { fs.unlinkSync(temp); } catch { /* 临时文件可能不存在 */ }
       throw error;
     }
+    // Windows 目标被占用时先挪走旧文件；新文件落不回去就把旧文件原样还原。
+    try { fs.renameSync(file, backup); } catch (error2) {
+      try { fs.unlinkSync(temp); } catch { /* 临时文件可能不存在 */ }
+      throw error2;
+    }
+    try {
+      fs.renameSync(temp, file);
+    } catch (error2) {
+      try { fs.renameSync(backup, file); } catch { /* 尽力还原 */ }
+      try { fs.unlinkSync(temp); } catch { /* 临时文件可能不存在 */ }
+      throw error2;
+    }
+    try { fs.unlinkSync(backup); } catch { /* 备份清理失败不影响数据 */ }
   }
+}
+
+function writeFileAtomic(file, content) {
+  ensureDir(path.dirname(file));
+  const temp = uniqueTemp(file);
+  fs.writeFileSync(temp, content);
+  renameWithBackup(temp, file);
+}
+
+function writeJsonAtomic(file, value) {
+  // 落盘用紧凑 JSON：120 场对局带逐回合与击杀事件时，缩进 2 会让文件胖 42%
+  // （6.2MB → 3.6MB），每次保存多花约 8ms 在主进程上。读取路径不变，文件仍是标准 JSON。
+  writeFileAtomic(file, JSON.stringify(value));
+}
+
+// 清理本应用上次异常退出遗留的 .tmp 临时文件（只限该账号目录，不碰其它文件）。
+function cleanTempFiles(dir) {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.endsWith('.tmp')) {
+        try { fs.unlinkSync(path.join(dir, name)); } catch { /* 文件可能正被写入 */ }
+      }
+    }
+  } catch { /* 目录可能不存在 */ }
 }
 
 function copyIfExists(source, target) {
@@ -110,6 +151,7 @@ class AppStore {
 
   loadAccount(id) {
     ensureDir(this.accountDir(id));
+    cleanTempFiles(this.accountDir(id));
     this.data = { ...DEFAULT_DATA, ...readJson(this.dataFile(id), {}) };
     this.settings = { ...DEFAULT_SETTINGS, ...readJson(this.settingsFile(id), {}) };
   }
@@ -152,7 +194,7 @@ class AppStore {
 
   setCredential(credential) {
     if (!this.safeStorage?.isEncryptionAvailable()) throw new Error('当前系统无法加密保存登录态。');
-    fs.writeFileSync(this.credentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
+    writeFileAtomic(this.credentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
     return credential;
   }
 
@@ -172,7 +214,8 @@ class AppStore {
 
   setWegameCredential(credential) {
     if (!this.safeStorage?.isEncryptionAvailable()) throw new Error('当前系统无法加密保存登录态。');
-    fs.writeFileSync(this.wegameCredentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
+    // 自动续期频繁改写此文件，非原子写被中断会留下半截密文，下次启动被迫重扫码。
+    writeFileAtomic(this.wegameCredentialsFile(), this.safeStorage.encryptString(JSON.stringify(credential)));
     return credential;
   }
 
@@ -274,4 +317,4 @@ class AppStore {
   }
 }
 
-module.exports = { AppStore, readJson, writeJsonAtomic, DEFAULT_DATA, DEFAULT_SETTINGS };
+module.exports = { AppStore, readJson, writeJsonAtomic, writeFileAtomic, DEFAULT_DATA, DEFAULT_SETTINGS };

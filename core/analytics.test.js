@@ -70,15 +70,33 @@ test('merge does not wipe existing kill events when a later sync has no round de
     id: 'duel-1', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a', mode: 'competitive',
     killEvents: [{ roundNum: 1, killer: 'me', x: 0.4, y: 0.6 }],
     roundLog: [{ round_num: 1, is_attack: 1, is_win: 1 }],
+    scoreboard: [{ name: 'me', kills: 12 }],
+    weapons: [{ name: 'Vandal', kills: 10 }],
   };
   const refreshed = {
-    ...old, kills: 22, killEvents: [], roundLog: [],
+    ...old, kills: 22, killEvents: [], roundLog: [], scoreboard: [], weapons: [],
   };
   const merged = A.mergeSyncedMatches([old], [refreshed], 'subject-a', 'subject-a');
   assert.equal(merged.length, 1);
   assert.equal(merged[0].kills, 22, '列表真值仍用新值');
   assert.equal(merged[0].killEvents.length, 1, '空事件不得覆盖已有坐标');
   assert.equal(merged[0].roundLog.length, 1, '空回合不得覆盖已有回合');
+  assert.equal(merged[0].scoreboard.length, 1, '详情拉取失败带空记分板不得洗掉历史十人记分板');
+  assert.equal(merged[0].weapons.length, 1, '空武器统计不得洗掉历史武器真值');
+});
+
+test('merge still takes fresh non-empty scoreboard and weapons', () => {
+  const old = {
+    id: 'duel-3', startedAt: '2026-11-01T12:00:00Z', subject: 'subject-a',
+    scoreboard: [{ name: 'old' }], weapons: [{ name: 'Vandal', kills: 10 }],
+  };
+  const refreshed = {
+    ...old,
+    scoreboard: [{ name: 'new' }], weapons: [{ name: 'Phantom', kills: 20 }],
+  };
+  const merged = A.mergeMatches([old], [refreshed]);
+  assert.equal(merged[0].scoreboard[0].name, 'new', '新的非空记分板必须覆盖旧的');
+  assert.equal(merged[0].weapons[0].name, 'Phantom', '新的非空武器统计必须覆盖旧的');
 });
 
 test('merge still takes fresh non-empty kill events', () => {

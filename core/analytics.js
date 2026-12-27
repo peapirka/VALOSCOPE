@@ -353,6 +353,14 @@ function mergeMatches(existing = [], incoming = []) {
       roundLog: (Array.isArray(match.roundLog) && match.roundLog.length)
         ? match.roundLog
         : (Array.isArray(current.roundLog) ? current.roundLog : match.roundLog),
+      // 十人记分板与武器统计同理：同步时某场 GetBattleDetail 失败会带空数组，
+      // 直接 spread 会把历史已落盘的真值洗掉，导致单场详情的 FULL SCOREBOARD 变空。
+      scoreboard: (Array.isArray(match.scoreboard) && match.scoreboard.length)
+        ? match.scoreboard
+        : (Array.isArray(current.scoreboard) && current.scoreboard.length ? current.scoreboard : match.scoreboard),
+      weapons: (Array.isArray(match.weapons) && match.weapons.length)
+        ? match.weapons
+        : (Array.isArray(current.weapons) && current.weapons.length ? current.weapons : match.weapons),
     });
   }
   return [...map.values()].sort((a, b) => {

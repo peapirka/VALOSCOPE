@@ -877,36 +877,32 @@ async function runSmokeTest() {
       const row = [...document.querySelectorAll('#recentMatchesTable tbody tr')].find((r) => (r.dataset.match || '').includes('smoke-long-id'));
       if (!row) return { found: false };
       row.click();
-      // 等默认宽屏动画（.22s）走完再读宽度，避免读到过渡中间态导致假阴性。
-      const drawer0 = document.querySelector('.match-drawer');
-      let prevW = 0, before = 0;
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 60));
-        before = drawer0.getBoundingClientRect().width;
-        if (Math.abs(before - prevW) < 2) break;
-        prevW = before;
-      }
-      const shown = document.querySelector('#drawerContent .match-id')?.textContent || '';
+      // 等 .22s 宽度过渡真正走完并连续两次稳定，避免读到动画中间态导致假阴性。
+      const waitStable = async (getW, minMs = 260) => {
+        await new Promise((r) => setTimeout(r, minMs));
+        let prev = getW(), stable = 0;
+        for (let i = 0; i < 25; i++) {
+          await new Promise((r) => setTimeout(r, 60));
+          const w = getW();
+          if (Math.abs(w - prev) < 2) { stable += 1; if (stable >= 2) return w; }
+          else stable = 0;
+          prev = w;
+        }
+        return getW();
+      };
       const drawer = document.querySelector('.match-drawer');
-      const wide = drawer.classList.contains('wide') && before > 1000;
+      const getW = () => drawer.getBoundingClientRect().width;
+      const before = await waitStable(getW);
+      const shown = document.querySelector('#drawerContent .match-id')?.textContent || '';
+      const targetWide = Math.min(1040, window.innerWidth * 0.92);
+      const wide = drawer.classList.contains('wide') && Math.abs(before - targetWide) < 8;
       document.querySelector('#drawerExpandButton').click();
-      let after = before;
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 60));
-        after = drawer.getBoundingClientRect().width;
-        if (after < before - 100) break;
-      }
+      const after = await waitStable(getW);
       const narrowed = !drawer.classList.contains('wide') && after < before - 100;
       document.querySelector('#drawerExpandButton').click();
-      let finalW = 0, prevF = 0;
-      for (let i = 0; i < 20; i++) {
-        await new Promise((r) => setTimeout(r, 60));
-        finalW = drawer.getBoundingClientRect().width;
-        if (Math.abs(finalW - prevF) < 2) break;
-        prevF = finalW;
-      }
-      const restored = drawer.classList.contains('wide') && Math.abs(finalW - before) < 8;
-      return { found: true, full: shown.includes('smoke-long-id') && shown.length > 24, wide, narrowed, restored, diag: { before, after, final: finalW, btn: document.querySelector('#drawerExpandButton')?.textContent } };
+      const finalW = await waitStable(getW);
+      const restored = drawer.classList.contains('wide') && Math.abs(finalW - targetWide) < 8 && finalW > after + 100;
+      return { found: true, full: shown.includes('smoke-long-id') && shown.length > 24, wide, narrowed, restored, diag: { before, after, final: finalW, targetWide, btn: document.querySelector('#drawerExpandButton')?.textContent } };
     })()`);
     // 单场详情改版：COMBAT BREAKDOWN 换成紧凑数据总览；KAST 栏位删除；时间线一行六回合。
     checks.matchDetailRevamp = await mainWindow.webContents.executeJavaScript(`(() => {
@@ -1724,6 +1720,8 @@ function registerIpc() {
     send('app:dataChanged', state);
     send('app:settingsChanged', { ...store.settings, themeDark: nativeTheme.shouldUseDarkColors });
     send('app:themeChanged', { theme: nativeTheme.themeSource, dark: nativeTheme.shouldUseDarkColors });
+    // 续期定时器按旧账号的排期跑，切换后必须重排，否则新账号的短票可能等到旧排期才换。
+    scheduleWegameRefresh();
     return state;
   });
   ipcMain.handle('account:delete', (_event, id, deleteData) => {
@@ -1735,6 +1733,7 @@ function registerIpc() {
     send('app:dataChanged', result.state);
     send('app:settingsChanged', { ...store.settings, themeDark: nativeTheme.shouldUseDarkColors });
     send('app:themeChanged', { theme: nativeTheme.themeSource, dark: nativeTheme.shouldUseDarkColors });
+    scheduleWegameRefresh();
     return result;
   });
 
